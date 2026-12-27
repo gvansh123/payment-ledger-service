@@ -14,6 +14,9 @@ import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
 import org.mockito.ArgumentCaptor;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -34,6 +37,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -52,7 +56,9 @@ import static org.mockito.Mockito.when;
 
 class PaymentAcceptanceDatabaseGuardTest {
     private static final String SAFE_URL =
-            "jdbc:postgresql://localhost:5432/payment_ledger_v6_test";
+            "jdbc:postgresql://127.0.0.1:55432/payment_ledger_v6_test";
+    private static final String IDENTITY_QUERY =
+            "SELECT current_database(), current_user, session_user, host(inet_server_addr()), inet_server_port()";
 
     @Test
     void acceptsOnlyTheDedicatedDatabaseAndUser() {
@@ -82,7 +88,7 @@ class PaymentAcceptanceDatabaseGuardTest {
     void rejectsApplicationDatabaseUrl() {
         assertThrows(IllegalArgumentException.class, () ->
                 PaymentAcceptanceIntegrationTest.TestDatabaseTarget.parse(
-                        "jdbc:postgresql://localhost:5432/payment_ledger", "payment_ledger_test", null));
+                        "jdbc:postgresql://127.0.0.1:55432/payment_ledger", "payment_ledger_test", null));
     }
 
     @Test
@@ -97,6 +103,22 @@ class PaymentAcceptanceDatabaseGuardTest {
         assertThrows(IllegalArgumentException.class, () ->
                 PaymentAcceptanceIntegrationTest.TestDatabaseTarget.parse(
                         SAFE_URL + "?user=payment_ledger_test", "payment_ledger_test", null));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "jdbc:postgresql://localhost:55432/payment_ledger_v6_test",
+            "jdbc:postgresql://127.0.0.2:55432/payment_ledger_v6_test",
+            "jdbc:postgresql://127.0.0.1:5432/payment_ledger_v6_test",
+            "jdbc:postgresql://127.0.0.1:55433/payment_ledger_v6_test",
+            "jdbc:postgresql://127.0.0.1/payment_ledger_v6_test",
+            "jdbc:postgresql://127.0.0.1:55432/payment_ledger_v6_test?sslmode=disable",
+            "jdbc:postgresql://payment_ledger_test@127.0.0.1:55432/payment_ledger_v6_test",
+            "jdbc:postgresql://127.0.0.1:55432/payment_ledger_v6_test#fragment"
+    })
+    void rejectsOtherEndpointsAndUrlOptions(String url) {
+        assertThrows(IllegalArgumentException.class, () ->
+                PaymentAcceptanceIntegrationTest.TestDatabaseTarget.parse(url, "payment_ledger_test", null));
     }
 
     @Test
@@ -184,18 +206,57 @@ class PaymentAcceptanceDatabaseGuardTest {
         assertSame(guarded, flyway.getConfiguration().getDataSource());
     }
 
-    @Test
-    void validatesEveryBorrowedConnectionAndRejectsMismatches() throws SQLException {
+    @ParameterizedTest
+    @MethodSource("invalidIdentities")
+    void rejectsMismatchedOrNullIdentityAndClosesConnection(
+            String database, String currentUser, String sessionUser, String address, String port) throws SQLException {
         HikariDataSource delegate = mock(HikariDataSource.class);
         Connection connection = mock(Connection.class);
         Statement statement = mock(Statement.class);
         ResultSet resultSet = mock(ResultSet.class);
         when(delegate.getConnection()).thenReturn(connection);
         when(connection.createStatement()).thenReturn(statement);
-        when(statement.executeQuery("SELECT current_database(), current_user")).thenReturn(resultSet);
+        when(statement.executeQuery(IDENTITY_QUERY)).thenReturn(resultSet);
         when(resultSet.next()).thenReturn(true);
-        when(resultSet.getString(1)).thenReturn("payment_ledger");
-        when(resultSet.getString(2)).thenReturn("payment_ledger_test");
+        when(resultSet.getString(1)).thenReturn(database);
+        when(resultSet.getString(2)).thenReturn(currentUser);
+        when(resultSet.getString(3)).thenReturn(sessionUser);
+        when(resultSet.getString(4)).thenReturn(address);
+        when(resultSet.getString(5)).thenReturn(port);
+
+        var guarded = new PaymentAcceptanceIntegrationTest.GuardedDataSource(delegate);
+        assertThrows(SQLException.class, guarded::getConnection);
+        verify(connection).close();
+    }
+
+    private static Stream<Arguments> invalidIdentities() {
+        String database = "payment_ledger_v6_test";
+        String user = "payment_ledger_test";
+        String address = "127.0.0.1";
+        String port = "55432";
+        return Stream.of(
+                Arguments.of("payment_ledger", user, user, address, port),
+                Arguments.of(database, "other", user, address, port),
+                Arguments.of(database, user, "other", address, port),
+                Arguments.of(database, user, user, "127.0.0.2", port),
+                Arguments.of(database, user, user, address, "5432"),
+                Arguments.of(null, user, user, address, port),
+                Arguments.of(database, null, user, address, port),
+                Arguments.of(database, user, null, address, port),
+                Arguments.of(database, user, user, null, port),
+                Arguments.of(database, user, user, address, null));
+    }
+
+    @Test
+    void rejectsMissingIdentityRowAndClosesConnection() throws SQLException {
+        HikariDataSource delegate = mock(HikariDataSource.class);
+        Connection connection = mock(Connection.class);
+        Statement statement = mock(Statement.class);
+        ResultSet resultSet = mock(ResultSet.class);
+        when(delegate.getConnection()).thenReturn(connection);
+        when(connection.createStatement()).thenReturn(statement);
+        when(statement.executeQuery(IDENTITY_QUERY)).thenReturn(resultSet);
+        when(resultSet.next()).thenReturn(false);
 
         var guarded = new PaymentAcceptanceIntegrationTest.GuardedDataSource(delegate);
         assertThrows(SQLException.class, guarded::getConnection);
@@ -210,15 +271,39 @@ class PaymentAcceptanceDatabaseGuardTest {
         ResultSet resultSet = mock(ResultSet.class);
         when(delegate.getConnection()).thenReturn(connection);
         when(connection.createStatement()).thenReturn(statement);
-        when(statement.executeQuery("SELECT current_database(), current_user")).thenReturn(resultSet);
-        when(resultSet.next()).thenReturn(true);
-        when(resultSet.getString(1)).thenReturn("payment_ledger_v6_test");
-        when(resultSet.getString(2)).thenReturn("payment_ledger_test");
+        when(statement.executeQuery(IDENTITY_QUERY)).thenReturn(resultSet);
+        stubValidIdentity(resultSet);
 
         var guarded = new PaymentAcceptanceIntegrationTest.GuardedDataSource(delegate);
         assertSame(connection, guarded.getConnection());
+        assertSame(connection, guarded.getConnection());
+        verify(statement, org.mockito.Mockito.times(2)).executeQuery(IDENTITY_QUERY);
         assertThrows(SQLException.class, () -> guarded.unwrap(HikariDataSource.class));
         assertThrows(SQLException.class, () -> guarded.getConnection("other", "other"));
+    }
+
+    @Test
+    void rejectsWrongEndpointBeforeFlywayOrFreshnessChecks() throws SQLException {
+        Flyway flyway = mock(Flyway.class);
+        Configuration configuration = mock(Configuration.class);
+        HikariDataSource delegate = mock(HikariDataSource.class);
+        Connection connection = mock(Connection.class);
+        Statement statement = mock(Statement.class);
+        ResultSet resultSet = mock(ResultSet.class);
+        when(flyway.getConfiguration()).thenReturn(configuration);
+        when(configuration.getDataSource()).thenReturn(
+                new PaymentAcceptanceIntegrationTest.GuardedDataSource(delegate));
+        when(delegate.getConnection()).thenReturn(connection);
+        when(connection.createStatement()).thenReturn(statement);
+        when(statement.executeQuery(IDENTITY_QUERY)).thenReturn(resultSet);
+        stubValidIdentity(resultSet);
+        when(resultSet.getString(5)).thenReturn("5432");
+
+        assertThrows(IllegalStateException.class, () ->
+                new PaymentAcceptanceIntegrationTest.DatabaseBootstrap(flyway));
+        verify(flyway, never()).migrate();
+        verify(statement, never()).executeQuery(contains("pg_catalog.pg_class"));
+        verify(connection).close();
     }
 
     @Test
@@ -229,10 +314,8 @@ class PaymentAcceptanceDatabaseGuardTest {
         ResultSet resultSet = mock(ResultSet.class);
         ResultSet freshResult = mock(ResultSet.class);
         when(connection.createStatement()).thenReturn(identityStatement, freshStatement);
-        when(identityStatement.executeQuery("SELECT current_database(), current_user")).thenReturn(resultSet);
-        when(resultSet.next()).thenReturn(true);
-        when(resultSet.getString(1)).thenReturn("payment_ledger_v6_test");
-        when(resultSet.getString(2)).thenReturn("payment_ledger_test");
+        when(identityStatement.executeQuery(IDENTITY_QUERY)).thenReturn(resultSet);
+        stubValidIdentity(resultSet);
         when(freshStatement.executeQuery(contains("SELECT EXISTS"))).thenReturn(freshResult);
         when(freshResult.next()).thenReturn(true);
         when(freshResult.getBoolean(1)).thenReturn(false);
@@ -241,7 +324,7 @@ class PaymentAcceptanceDatabaseGuardTest {
 
         InOrder order = inOrder(connection, identityStatement, freshStatement);
         order.verify(connection).createStatement();
-        order.verify(identityStatement).executeQuery("SELECT current_database(), current_user");
+        order.verify(identityStatement).executeQuery(IDENTITY_QUERY);
         order.verify(connection).createStatement();
         order.verify(freshStatement).executeQuery(contains("SELECT EXISTS"));
     }
@@ -252,9 +335,8 @@ class PaymentAcceptanceDatabaseGuardTest {
         Statement statement = mock(Statement.class);
         ResultSet resultSet = mock(ResultSet.class);
         when(connection.createStatement()).thenReturn(statement);
-        when(statement.executeQuery("SELECT current_database(), current_user")).thenReturn(resultSet);
-        when(resultSet.next()).thenReturn(true);
-        when(resultSet.getString(1)).thenReturn("payment_ledger_v6_test");
+        when(statement.executeQuery(IDENTITY_QUERY)).thenReturn(resultSet);
+        stubValidIdentity(resultSet);
         when(resultSet.getString(2)).thenReturn("payment_ledger");
 
         assertThrows(SQLException.class, () -> PaymentAcceptanceIntegrationTest.verifyFreshDatabase(connection));
@@ -269,10 +351,8 @@ class PaymentAcceptanceDatabaseGuardTest {
         ResultSet identity = mock(ResultSet.class);
         ResultSet fresh = mock(ResultSet.class);
         when(connection.createStatement()).thenReturn(identityStatement, freshStatement);
-        when(identityStatement.executeQuery("SELECT current_database(), current_user")).thenReturn(identity);
-        when(identity.next()).thenReturn(true);
-        when(identity.getString(1)).thenReturn("payment_ledger_v6_test");
-        when(identity.getString(2)).thenReturn("payment_ledger_test");
+        when(identityStatement.executeQuery(IDENTITY_QUERY)).thenReturn(identity);
+        stubValidIdentity(identity);
         when(freshStatement.executeQuery(contains("SELECT EXISTS"))).thenReturn(fresh);
         when(fresh.next()).thenReturn(true);
         when(fresh.getBoolean(1)).thenReturn(true);
@@ -289,10 +369,8 @@ class PaymentAcceptanceDatabaseGuardTest {
         ResultSet identity = mock(ResultSet.class);
         ResultSet schema = mock(ResultSet.class);
         when(connection.createStatement()).thenReturn(identityStatement, schemaStatement);
-        when(identityStatement.executeQuery("SELECT current_database(), current_user")).thenReturn(identity);
-        when(identity.next()).thenReturn(true);
-        when(identity.getString(1)).thenReturn("payment_ledger_v6_test");
-        when(identity.getString(2)).thenReturn("payment_ledger_test");
+        when(identityStatement.executeQuery(IDENTITY_QUERY)).thenReturn(identity);
+        stubValidIdentity(identity);
         when(schemaStatement.executeQuery(contains("pg_catalog.pg_class"))).thenReturn(schema);
         when(schema.next()).thenReturn(true);
         when(schema.getString(1)).thenReturn("relation");
@@ -303,7 +381,7 @@ class PaymentAcceptanceDatabaseGuardTest {
         assertTrue(failure.getMessage().contains("relation public.accounts"));
         InOrder order = inOrder(connection, identityStatement, schemaStatement);
         order.verify(connection).createStatement();
-        order.verify(identityStatement).executeQuery("SELECT current_database(), current_user");
+        order.verify(identityStatement).executeQuery(IDENTITY_QUERY);
         order.verify(connection).createStatement();
         order.verify(schemaStatement).executeQuery(contains("pg_catalog.pg_class"));
     }
@@ -318,10 +396,8 @@ class PaymentAcceptanceDatabaseGuardTest {
         ResultSet identity = mock(ResultSet.class);
         ResultSet objects = mock(ResultSet.class);
         when(connection.createStatement()).thenReturn(identityStatement, objectStatement);
-        when(identityStatement.executeQuery("SELECT current_database(), current_user")).thenReturn(identity);
-        when(identity.next()).thenReturn(true);
-        when(identity.getString(1)).thenReturn("payment_ledger_v6_test");
-        when(identity.getString(2)).thenReturn("payment_ledger_test");
+        when(identityStatement.executeQuery(IDENTITY_QUERY)).thenReturn(identity);
+        stubValidIdentity(identity);
         when(objectStatement.executeQuery(any(String.class))).thenReturn(objects);
         when(objects.next()).thenReturn(true);
         when(objects.getString(1)).thenReturn(kind);
@@ -476,15 +552,22 @@ class PaymentAcceptanceDatabaseGuardTest {
         when(configuration.getDataSource()).thenReturn(dataSource);
         when(dataSource.getConnection()).thenReturn(connection);
         when(connection.createStatement()).thenReturn(statement);
-        when(statement.executeQuery("SELECT current_database(), current_user")).thenReturn(identity);
-        when(identity.next()).thenReturn(true);
-        when(identity.getString(1)).thenReturn("payment_ledger_v6_test");
-        when(identity.getString(2)).thenReturn("payment_ledger_test");
+        when(statement.executeQuery(IDENTITY_QUERY)).thenReturn(identity);
+        stubValidIdentity(identity);
         when(statement.executeQuery(contains("pg_catalog.pg_class"))).thenReturn(objects);
         when(objects.next()).thenReturn(existingObject);
         when(statement.executeQuery(contains("SELECT EXISTS"))).thenReturn(fresh);
         when(fresh.next()).thenReturn(true);
         when(fresh.getBoolean(1)).thenReturn(false);
         return flyway;
+    }
+
+    private static void stubValidIdentity(ResultSet resultSet) throws SQLException {
+        when(resultSet.next()).thenReturn(true);
+        when(resultSet.getString(1)).thenReturn("payment_ledger_v6_test");
+        when(resultSet.getString(2)).thenReturn("payment_ledger_test");
+        when(resultSet.getString(3)).thenReturn("payment_ledger_test");
+        when(resultSet.getString(4)).thenReturn("127.0.0.1");
+        when(resultSet.getString(5)).thenReturn("55432");
     }
 }

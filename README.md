@@ -421,7 +421,7 @@ mvn clean test
 The PostgreSQL acceptance suite covers idempotency retries/conflicts, concurrent overspending, rollback, reversals, authorization, and reconciliation. It runs against a separately installed PostgreSQL instance when the following test-only environment variables are set:
 
 ```powershell
-$env:PAYMENT_LEDGER_TEST_DATABASE_URL = "jdbc:postgresql://localhost:5432/payment_ledger_v6_test"
+$env:PAYMENT_LEDGER_TEST_DATABASE_URL = "jdbc:postgresql://127.0.0.1:55432/payment_ledger_v6_test"
 $env:PAYMENT_LEDGER_TEST_DATABASE_USERNAME = "payment_ledger_test"
 $env:PAYMENT_LEDGER_TEST_DATABASE_PASSWORD = "<test-database-password>"
 mvn clean test
@@ -431,7 +431,11 @@ Create a fresh, dedicated disposable `payment_ledger_v6_test` database owned by 
 for each complete run. Provision and dispose of it outside the test code. Flyway applies
 the migrations once to the fresh database; tests retain their uniquely owned fixtures rather than
 truncating tables or deleting posted records. The suite verifies the database is empty on
-first use and validates the database and user on each borrowed connection. Run the integration
+first use and validates the database, current user, session user, and server address and port on each
+borrowed connection. The URL must match the one above exactly; aliases and query parameters are rejected.
+Independently verify that the listener on port 55432 belongs to the intended disposable PostgreSQL
+instance before running the suite; the database identity checks do not verify the listener process.
+Run the integration
 suite in one test JVM; a separate JVM requires a newly provisioned database. When
 `PAYMENT_LEDGER_TEST_DATABASE_URL` is unset, the PostgreSQL tests are explicitly skipped.
 The two integration classes execute sequentially under a shared JUnit resource lock even if

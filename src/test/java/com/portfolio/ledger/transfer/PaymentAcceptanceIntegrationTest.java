@@ -67,8 +67,6 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
-import java.net.URI;
-import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -982,12 +980,16 @@ class PaymentAcceptanceIntegrationTest {
 
     static void verifyConnection(Connection connection) throws SQLException {
         try (Statement statement = connection.createStatement();
-             ResultSet resultSet = statement.executeQuery("SELECT current_database(), current_user")) {
+             ResultSet resultSet = statement.executeQuery(
+                     "SELECT current_database(), current_user, session_user, host(inet_server_addr()), inet_server_port()")) {
             if (!resultSet.next()
                     || !TestDatabaseTarget.DATABASE_NAME.equals(resultSet.getString(1))
-                    || !TestDatabaseTarget.DATABASE_USER.equals(resultSet.getString(2))) {
-                throw new SQLException("Refusing database operation: connected database and user must be "
-                        + TestDatabaseTarget.DATABASE_NAME + " and " + TestDatabaseTarget.DATABASE_USER);
+                    || !TestDatabaseTarget.DATABASE_USER.equals(resultSet.getString(2))
+                    || !TestDatabaseTarget.DATABASE_USER.equals(resultSet.getString(3))
+                    || !TestDatabaseTarget.DATABASE_ADDRESS.equals(resultSet.getString(4))
+                    || !TestDatabaseTarget.DATABASE_PORT.equals(resultSet.getString(5))) {
+                throw new SQLException("Refusing database operation: connected database, users, and endpoint "
+                        + "must match the dedicated integration test target");
             }
         }
     }
@@ -1043,6 +1045,10 @@ class PaymentAcceptanceIntegrationTest {
     static record TestDatabaseTarget(String url, String username, String password) {
         static final String DATABASE_NAME = "payment_ledger_v6_test";
         static final String DATABASE_USER = "payment_ledger_test";
+        static final String DATABASE_ADDRESS = "127.0.0.1";
+        static final String DATABASE_PORT = "55432";
+        static final String DATABASE_URL = "jdbc:postgresql://" + DATABASE_ADDRESS + ":"
+                + DATABASE_PORT + "/" + DATABASE_NAME;
 
         static TestDatabaseTarget fromEnvironment() {
             return parse(
@@ -1055,25 +1061,9 @@ class PaymentAcceptanceIntegrationTest {
             if (url == null || url.isBlank()) {
                 throw new IllegalArgumentException("PAYMENT_LEDGER_TEST_DATABASE_URL is required");
             }
-            if (!url.startsWith("jdbc:postgresql://")) {
+            if (!DATABASE_URL.equals(url)) {
                 throw new IllegalArgumentException(
-                        "Test database URL must use jdbc:postgresql://host:port/payment_ledger_v6_test");
-            }
-
-            URI uri;
-            try {
-                uri = URI.create(url.substring("jdbc:".length()));
-            } catch (IllegalArgumentException exception) {
-                throw new IllegalArgumentException("Test database URL is malformed", exception);
-            }
-            if (!"postgresql".equals(uri.getScheme())
-                    || uri.getHost() == null
-                    || !("/" + DATABASE_NAME).equals(uri.getRawPath())
-                    || uri.getRawUserInfo() != null
-                    || containsCredentialParameter(uri.getRawQuery())
-                    || uri.getFragment() != null) {
-                throw new IllegalArgumentException(
-                        "Test database URL must target only " + DATABASE_NAME + " without embedded credentials");
+                        "Test database URL must be " + DATABASE_URL + " without additional parameters");
             }
             if (!DATABASE_USER.equals(username)) {
                 throw new IllegalArgumentException(
@@ -1082,21 +1072,5 @@ class PaymentAcceptanceIntegrationTest {
 
             return new TestDatabaseTarget(url, username, password);
         }
-
-        private static boolean containsCredentialParameter(String query) {
-            if (query == null) {
-                return false;
-            }
-            for (String parameter : query.split("&")) {
-                int separator = parameter.indexOf('=');
-                String rawName = separator < 0 ? parameter : parameter.substring(0, separator);
-                String name = URLDecoder.decode(rawName, StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
-                if ("user".equals(name) || "password".equals(name)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
     }
 }
