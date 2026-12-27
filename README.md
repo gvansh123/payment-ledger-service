@@ -78,6 +78,7 @@ All routes use the `/api/v1` prefix. Registration and login are public; other ro
 | `GET` | `/transfers?page=0&size=20` | Own transfers; admins see all |
 | `GET` | `/transfers/{id}` | Transfer participant or admin |
 | `POST` | `/transfers/{id}/reverse` | Admin only |
+| `POST` | `/admin/accounts/{accountId}/opening-balance` | Admin only; UUID and `Idempotency-Key` required |
 | `GET` | `/admin/reconciliation` | Admin only |
 | `GET` | `/admin/reconciliation/journals?page=0&size=20` | Admin only; journal-integrity issues |
 
@@ -172,6 +173,36 @@ Content-Type: application/json
 
 Money uses `NUMERIC(19,4)` / `BigDecimal`. Amounts must be positive and have no more than four fractional digits. Passwords must be at least 12 characters and fit BCrypt's 72-byte input limit. Repeating a completed request with the same user, operation, key, and payload returns the stored status/body; a different payload with that key is rejected. Idempotency keys expire after 30 days and are removed lazily when the same scope/key is used again.
 
+Administrators can initialize an eligible account exactly once:
+
+```http
+POST /api/v1/admin/accounts/33333333-3333-3333-3333-333333333333/opening-balance
+Authorization: Bearer <admin-access-token>
+Idempotency-Key: initial-balance-001
+Content-Type: application/json
+
+{"amount": 100.0000}
+```
+
+The `201` response contains `accountId`, `journalTransactionId`, `amount`, `currency` and
+`balance`. Currency comes only from the account. The amount must be positive, with at most
+15 integer and four fractional digits; zero is rejected without creating a journal.
+Only active accounts with finite zero balance and no opening journal, ledger entries, or
+transfer history are eligible. This is an initialization operation, not a deposit or
+balance-repair API. Registration and ordinary account creation still start at zero.
+An opening posts a debit to `OPENING_BALANCE_EQUITY_<CURRENCY>` and an equal customer credit.
+The equity account is provisioned or reused atomically; incorrect existing metadata causes
+a conflict. The account lock, journal, entries, balance, audit event and idempotency response
+commit together. Same-key/same-payload retries replay the committed response; different
+payloads conflict. Once the key expires, the account's existing journal still prevents
+another opening. The facade rejects callers with an ambient transaction.
+
+If an opening races with a transfer, the transfer can encounter an optimistic-lock
+failure after reading an account but before acquiring its lock. That transfer transaction
+rolls back; it does not partially post. The existing transfer workflow does not
+automatically retry or map that optimistic-lock failure to a dedicated retryable status.
+Once the failure is confirmed, retry the transfer with the same idempotency key.
+
 ## Database and financial constraints
 
 - V1 creates users/accounts; V2 creates transfers, ledger entries, and idempotency records; V3 creates audit logs and a database trigger that prevents ledger updates/deletes.
@@ -179,7 +210,9 @@ Money uses `NUMERIC(19,4)` / `BigDecimal`. Amounts must be positive and have no 
 - Both account locks are acquired in ascending UUID order to reduce deadlocks.
 - Reversals are new compensating transfers; original ledger entries are preserved. A reversal is rejected if the original recipient no longer has the funds available.
 - Registration never accepts a client-supplied role. Provision `ADMIN` users through a controlled database/operator process.
-- **Funding is not specified:** account creation starts at zero and there is no deposit/top-up API. A production deployment must define and audit an external funding/settlement integration before customer transfers can spend funds.
+- Account creation starts at zero; an administrator may initialize eligible accounts once.
+  There is no deposit/top-up API. A production deployment must define and audit an external
+  funding/settlement integration for subsequent funding.
 
 ## Tests
 
@@ -198,7 +231,14 @@ $env:PAYMENT_LEDGER_TEST_DATABASE_PASSWORD = "<test-database-password>"
 mvn clean test
 ```
 
-Create `payment_ledger_v6_test` as a dedicated disposable database owned by the test user
-before running the suite; the tests truncate its tables. The suite validates the database
-and user on each borrowed connection. When `PAYMENT_LEDGER_TEST_DATABASE_URL` is unset,
-the PostgreSQL tests are explicitly skipped.
+Create a fresh, dedicated disposable `payment_ledger_v6_test` database owned by the test user
+for each complete run. Provision and dispose of it outside the test code. Flyway applies
+the migrations once to the fresh database; tests retain their uniquely owned fixtures rather than
+truncating tables or deleting posted records. The suite verifies the database is empty on
+first use and validates the database and user on each borrowed connection. Run the integration
+suite in one test JVM; a separate JVM requires a newly provisioned database. When
+`PAYMENT_LEDGER_TEST_DATABASE_URL` is unset, the PostgreSQL tests are explicitly skipped.
+The two integration classes execute sequentially under a shared JUnit resource lock even if
+JUnit parallel execution is enabled. Do not run another test JVM or process against that
+database concurrently. Each suite invocation, including a rerun in the same JVM, requires
+a newly provisioned database.

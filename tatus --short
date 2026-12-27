@@ -1,0 +1,15 @@
+ README.md                                          |  81 [32m+++[m[31m-[m
+ .../account/AccountReconciliationService.java      |  54 [32m++[m[31m-[m
+ .../portfolio/ledger/account/AccountService.java   |  12 [32m+[m[31m-[m
+ .../ledger/account/JournalIntegrityValidator.java  | 126 [32m++++++[m
+ .../account/JournalReconciliationService.java      |  21 [32m+[m
+ .../ledger/account/ReconciliationController.java   |  21 [32m+[m[31m-[m
+ .../ledger/account/ReconciliationRepository.java   | 462 [32m+++++++++++++++++++++[m
+ .../ledger/ledger/LedgerEntryRepository.java       |   4 [32m+[m[31m-[m
+ .../AccountReconciliationControllerTest.java       | 128 [32m++++++[m
+ .../account/AccountReconciliationServiceTest.java  |  76 [32m++++[m
+ .../ledger/account/AccountStatementTest.java       | 108 [32m+++++[m
+ .../account/JournalIntegrityValidatorTest.java     | 157 [32m+++++++[m
+ .../account/ReconciliationRepositoryTest.java      | 200 [32m+++++++++[m
+ .../transfer/PaymentAcceptanceIntegrationTest.java | 255 [32m++++++++++++[m
+ 14 files changed, 1675 insertions(+), 30 deletions(-)

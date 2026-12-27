@@ -3,6 +3,7 @@ package com.portfolio.ledger.idempotency;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -29,5 +30,20 @@ class RequestFingerprintTest {
     void doesNotRoundAmountsBeyondTheDatabaseScale() {
         assertThrows(ArithmeticException.class, () -> fingerprint.hash(
                 "ACC1001", "ACC1002", new BigDecimal("5.00001"), "INR"));
+    }
+
+    @Test
+    void transferFingerprintRemainsByteForByteCompatible() {
+        assertEquals("1258c669b203fc0c7bd857f78e9c096f5f60370c6d355379f4f5a5d6bce13c50",
+                fingerprint.hash(" acc1001 ", "ACC1002", new BigDecimal("5"), "inr"));
+    }
+
+    @Test
+    void openingFingerprintCanonicalizesAmountAndIncludesAccount() {
+        UUID accountId = UUID.randomUUID();
+        String first = fingerprint.hashOpeningBalance(accountId, new BigDecimal("5"));
+        assertEquals(first, fingerprint.hashOpeningBalance(accountId, new BigDecimal("5.0000")));
+        assertNotEquals(first, fingerprint.hashOpeningBalance(accountId, new BigDecimal("5.0001")));
+        assertNotEquals(first, fingerprint.hashOpeningBalance(UUID.randomUUID(), new BigDecimal("5")));
     }
 }

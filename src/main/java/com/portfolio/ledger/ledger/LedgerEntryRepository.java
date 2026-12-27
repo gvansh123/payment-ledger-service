@@ -19,6 +19,15 @@ public class LedgerEntryRepository {
     }
 
     @Transactional(readOnly = true)
+    public boolean existsByAccountId(UUID accountId) {
+        return !entityManager.createQuery(
+                        "select e.id from LedgerEntry e where e.account.id = :accountId", UUID.class)
+                .setParameter("accountId", accountId)
+                .setMaxResults(1)
+                .getResultList().isEmpty();
+    }
+
+    @Transactional(readOnly = true)
     public List<LedgerEntry> findAllByTransfer_IdOrderByCreatedAtAsc(UUID transferId) {
         return entityManager.createQuery(
                         "select e from LedgerEntry e where e.transfer.id = :transferId order by e.createdAt asc",

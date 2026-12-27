@@ -20,4 +20,16 @@ public interface AccountRepository extends JpaRepository<Account, UUID> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select a from Account a where a.id = :id")
     Optional<Account> findByIdForUpdate(@Param("id") UUID id);
+
+    @Query(value = """
+            SELECT (balance IS NULL OR balance = CAST('NaN' AS numeric)) AS "invalidBalance",
+                   (balance = 0) AS "zeroBalance"
+            FROM accounts WHERE id = :id FOR UPDATE
+            """, nativeQuery = true)
+    Optional<LockedOpeningBalance> findOpeningBalanceForUpdate(@Param("id") UUID id);
+
+    interface LockedOpeningBalance {
+        boolean getInvalidBalance();
+        boolean getZeroBalance();
+    }
 }

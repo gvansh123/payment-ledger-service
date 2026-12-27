@@ -19,6 +19,15 @@ public class RequestFingerprint {
         String normalizedAmount = amount.setScale(4, RoundingMode.UNNECESSARY).toPlainString();
         String normalizedCurrency = currency.trim().toUpperCase(Locale.ROOT);
         String canonical = field(source) + field(destination) + field(normalizedAmount) + field(normalizedCurrency);
+        return digest(canonical);
+    }
+
+    public String hashOpeningBalance(UUID accountId, BigDecimal amount) {
+        String normalizedAmount = amount.setScale(4, RoundingMode.UNNECESSARY).toPlainString();
+        return digest(field("OPENING_BALANCE") + field(accountId.toString()) + field(normalizedAmount));
+    }
+
+    private String digest(String canonical) {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(digest);

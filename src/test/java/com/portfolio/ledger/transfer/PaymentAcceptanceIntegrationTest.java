@@ -8,7 +8,6 @@ import com.portfolio.ledger.account.JournalReconciliationService;
 import com.portfolio.ledger.auth.UserPrincipal;
 import com.portfolio.ledger.exception.ConflictException;
 import com.portfolio.ledger.exception.ForbiddenException;
-import com.portfolio.ledger.idempotency.IdempotencyRecordRepository;
 import com.portfolio.ledger.ledger.LedgerEntry;
 import com.portfolio.ledger.ledger.LedgerEntryRepository;
 import com.portfolio.ledger.ledger.LedgerEntryType;
@@ -26,9 +25,16 @@ import com.zaxxer.hikari.HikariDataSource;
 import jakarta.persistence.EntityManagerFactory;
 import org.flywaydb.core.Flyway;
 import org.hibernate.SessionFactory;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.extension.AfterAllCallback;
+import org.junit.jupiter.api.extension.BeforeAllCallback;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.extension.ExtensionContext;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.AnnotatedBeanDefinition;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
@@ -47,14 +53,15 @@ import org.springframework.context.annotation.Primary;
 import org.springframework.core.env.Environment;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.PageRequest;
-import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DelegatingDataSource;
 import org.springframework.orm.jpa.JpaVendorAdapter;
 import org.springframework.orm.jpa.persistenceunit.PersistenceUnitManager;
 import org.springframework.test.context.ContextConfiguration;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.junit.jupiter.SpringExtension;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -88,6 +95,11 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@ExtendWith({PaymentAcceptanceIntegrationTest.DatabaseLifecycleExtension.class, SpringExtension.class})
+@TestInstance(TestInstance.Lifecycle.PER_METHOD)
+@Execution(ExecutionMode.SAME_THREAD)
+@ResourceLock("payment-ledger-disposable-database")
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
 @ContextConfiguration(initializers = PaymentAcceptanceIntegrationTest.DatabaseTargetInitializer.class)
 @Import(PaymentAcceptanceIntegrationTest.TestDatabaseConfiguration.class)
@@ -120,8 +132,6 @@ class PaymentAcceptanceIntegrationTest {
     @Autowired
     JournalPostingService journalPostingService;
     @Autowired
-    IdempotencyRecordRepository idempotencyRepository;
-    @Autowired
     TransferService transferService;
     @Autowired
     AccountService accountService;
@@ -131,11 +141,6 @@ class PaymentAcceptanceIntegrationTest {
     JournalReconciliationService journalReconciliationService;
     @Autowired
     EntityManagerFactory entityManagerFactory;
-
-    @BeforeEach
-    void clearDatabase() {
-        truncateDatabase(jdbcTemplate);
-    }
 
     @Test
     void identicalIdempotencyRetriesCreateOnlyOneTransferAndTwoEntries() {
@@ -153,8 +158,10 @@ class PaymentAcceptanceIntegrationTest {
         UUID transferId = responses.getFirst().body().id();
         assertTrue(responses.stream().allMatch(response -> response.body().id().equals(transferId)));
         assertEquals(2, ledgerEntryRepository.findAllByTransfer_IdOrderByCreatedAtAsc(transferId).size());
-        assertEquals(1, idempotencyRepository.count());
-        assertEquals(1, transferRepository.count());
+        assertEquals(1L, jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM idempotency_records WHERE user_id = ?", Long.class, user.getId()));
+        assertEquals(1L, jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM transfers WHERE initiated_by = ?", Long.class, user.getId()));
     }
 
     @Test
@@ -230,11 +237,36 @@ class PaymentAcceptanceIntegrationTest {
         fundForTest(source, user, new BigDecimal("500.0000"));
         BigDecimal originalSource = reload(source).getBalance();
         BigDecimal originalDestination = reload(destination).getBalance();
-        long originalTransferCount = transferRepository.count();
-        long originalJournalCount = journalTransactionRepository.count();
+        long originalTransferCount = jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM transfers WHERE initiated_by = ?", Long.class, user.getId());
+        long originalJournalCount = jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM journal_transactions WHERE actor_id = ?", Long.class, user.getId());
         long originalLedgerEntryCount = jdbcTemplate.queryForObject(
-                "SELECT count(*) FROM ledger_entries", Long.class);
-        jdbcTemplate.execute("""
+                "SELECT count(*) FROM ledger_entries WHERE account_id = ?", Long.class, source.getId());
+        withLedgerInsertFailure(jdbcTemplate, source.getId(), destination.getId(), () ->
+                assertThrows(DataIntegrityViolationException.class, () -> transferService.create(
+                        UserPrincipal.from(user), "rollback-key", request(source, destination, "25"))));
+
+        assertEquals(originalSource, reload(source).getBalance());
+        assertEquals(originalDestination, reload(destination).getBalance());
+        assertEquals(originalTransferCount, jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM transfers WHERE initiated_by = ?", Long.class, user.getId()));
+        assertEquals(originalJournalCount, jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM journal_transactions WHERE actor_id = ?", Long.class, user.getId()));
+        assertEquals(originalLedgerEntryCount,
+                jdbcTemplate.queryForObject(
+                        "SELECT count(*) FROM ledger_entries WHERE account_id = ?", Long.class, source.getId()));
+    }
+
+    static void withLedgerInsertFailure(JdbcTemplate jdbc, UUID source, UUID destination, Runnable test) {
+        try (Cleanup function = createFailureFunction(jdbc);
+             Cleanup trigger = createFailureTrigger(jdbc, source, destination)) {
+            test.run();
+        }
+    }
+
+    private static Cleanup createFailureFunction(JdbcTemplate jdbc) {
+        jdbc.execute("""
                 CREATE FUNCTION reject_test_ledger_insert() RETURNS trigger AS $$
                 BEGIN
                     NEW.amount := -1;
@@ -242,26 +274,24 @@ class PaymentAcceptanceIntegrationTest {
                 END;
                 $$ LANGUAGE plpgsql
                 """);
-        jdbcTemplate.execute("""
+        return () -> jdbc.execute("DROP FUNCTION reject_test_ledger_insert()");
+    }
+
+    private static Cleanup createFailureTrigger(JdbcTemplate jdbc, UUID source, UUID destination) {
+        jdbc.execute("""
                 CREATE TRIGGER trg_reject_test_ledger_insert
                 BEFORE INSERT ON ledger_entries
-                FOR EACH ROW EXECUTE FUNCTION reject_test_ledger_insert()
-                """);
+                FOR EACH ROW
+                WHEN (NEW.account_id = '%s'::uuid OR NEW.account_id = '%s'::uuid)
+                EXECUTE FUNCTION reject_test_ledger_insert()
+                """.formatted(source, destination));
+        return () -> jdbc.execute("DROP TRIGGER trg_reject_test_ledger_insert ON ledger_entries");
+    }
 
-        try {
-            assertThrows(DataIntegrityViolationException.class, () -> transferService.create(
-                    UserPrincipal.from(user), "rollback-key", request(source, destination, "25")));
-        } finally {
-            jdbcTemplate.execute("DROP TRIGGER trg_reject_test_ledger_insert ON ledger_entries");
-            jdbcTemplate.execute("DROP FUNCTION reject_test_ledger_insert()");
-        }
-
-        assertEquals(originalSource, reload(source).getBalance());
-        assertEquals(originalDestination, reload(destination).getBalance());
-        assertEquals(originalTransferCount, transferRepository.count());
-        assertEquals(originalJournalCount, journalTransactionRepository.count());
-        assertEquals(originalLedgerEntryCount,
-                jdbcTemplate.queryForObject("SELECT count(*) FROM ledger_entries", Long.class));
+    @FunctionalInterface
+    interface Cleanup extends AutoCloseable {
+        @Override
+        void close();
     }
 
     @Test
@@ -666,17 +696,172 @@ class PaymentAcceptanceIntegrationTest {
                 "SELECT actor_id FROM journal_transactions WHERE id = ?", UUID.class, journalId);
     }
 
-    static void truncateDatabase(JdbcTemplate template) {
-        template.execute((ConnectionCallback<Void>) connection -> {
-            verifyConnection(connection);
-            try (Statement statement = connection.createStatement()) {
-                statement.execute("""
-                        TRUNCATE TABLE audit_logs, idempotency_records, ledger_entries, transfers, accounts, users
-                        RESTART IDENTITY CASCADE
-                        """);
+    static void verifyFreshDatabase(Connection connection) throws SQLException {
+        verifyConnection(connection);
+        try (Statement statement = connection.createStatement();
+                ResultSet result = statement.executeQuery("""
+                        SELECT EXISTS (SELECT 1 FROM users)
+                            OR EXISTS (SELECT 1 FROM accounts)
+                            OR EXISTS (SELECT 1 FROM transfers)
+                            OR EXISTS (SELECT 1 FROM journal_transactions)
+                            OR EXISTS (SELECT 1 FROM ledger_entries)
+                            OR EXISTS (SELECT 1 FROM general_ledger_accounts)
+                            OR EXISTS (SELECT 1 FROM idempotency_records)
+                            OR EXISTS (SELECT 1 FROM audit_logs)
+                        """)) {
+            if (!result.next() || result.getBoolean(1)) {
+                throw new SQLException("Integration tests require a fresh disposable test database");
             }
-            return null;
-        });
+        }
+    }
+
+    static void verifyUninitializedDatabase(Connection connection) throws SQLException {
+        verifyConnection(connection);
+        try (Statement statement = connection.createStatement();
+                ResultSet result = statement.executeQuery("""
+                        SELECT object_kind, object_name FROM (
+                            SELECT 'schema' AS object_kind, n.nspname AS object_name
+                            FROM pg_catalog.pg_namespace n
+                            WHERE n.nspname NOT IN ('public', 'information_schema')
+                              AND n.nspname !~ '^pg_'
+                            UNION ALL
+                            SELECT 'relation', n.nspname || '.' || c.relname
+                            FROM pg_catalog.pg_class c
+                            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                            WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+                            UNION ALL
+                            SELECT 'routine', n.nspname || '.' || p.proname
+                            FROM pg_catalog.pg_proc p
+                            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+                            WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+                            UNION ALL
+                            SELECT 'type', n.nspname || '.' || t.typname
+                            FROM pg_catalog.pg_type t
+                            JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+                            WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+                              AND t.typtype IN ('b', 'c', 'd', 'e', 'r', 'm') AND t.typelem = 0
+                            UNION ALL
+                            SELECT 'extension', e.extname FROM pg_catalog.pg_extension e
+                            WHERE e.extname <> 'plpgsql'
+                            UNION ALL
+                            SELECT 'operator', n.nspname || '.' || o.oprname
+                            FROM pg_catalog.pg_operator o
+                            JOIN pg_catalog.pg_namespace n ON n.oid = o.oprnamespace
+                            WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+                            UNION ALL
+                            SELECT 'operator class', n.nspname || '.' || o.opcname
+                            FROM pg_catalog.pg_opclass o
+                            JOIN pg_catalog.pg_namespace n ON n.oid = o.opcnamespace
+                            WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+                            UNION ALL
+                            SELECT 'operator family', n.nspname || '.' || o.opfname
+                            FROM pg_catalog.pg_opfamily o
+                            JOIN pg_catalog.pg_namespace n ON n.oid = o.opfnamespace
+                            WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+                            UNION ALL
+                            SELECT 'collation', n.nspname || '.' || c.collname
+                            FROM pg_catalog.pg_collation c
+                            JOIN pg_catalog.pg_namespace n ON n.oid = c.collnamespace
+                            WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+                            UNION ALL
+                            SELECT 'conversion', n.nspname || '.' || c.conname
+                            FROM pg_catalog.pg_conversion c
+                            JOIN pg_catalog.pg_namespace n ON n.oid = c.connamespace
+                            WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+                            UNION ALL
+                            SELECT 'text search configuration', n.nspname || '.' || c.cfgname
+                            FROM pg_catalog.pg_ts_config c
+                            JOIN pg_catalog.pg_namespace n ON n.oid = c.cfgnamespace
+                            WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+                            UNION ALL
+                            SELECT 'text search dictionary', n.nspname || '.' || d.dictname
+                            FROM pg_catalog.pg_ts_dict d
+                            JOIN pg_catalog.pg_namespace n ON n.oid = d.dictnamespace
+                            WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+                            UNION ALL
+                            SELECT 'text search parser', n.nspname || '.' || p.prsname
+                            FROM pg_catalog.pg_ts_parser p
+                            JOIN pg_catalog.pg_namespace n ON n.oid = p.prsnamespace
+                            WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+                            UNION ALL
+                            SELECT 'text search template', n.nspname || '.' || t.tmplname
+                            FROM pg_catalog.pg_ts_template t
+                            JOIN pg_catalog.pg_namespace n ON n.oid = t.tmplnamespace
+                            WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+                            UNION ALL
+                            SELECT 'language', l.lanname FROM pg_catalog.pg_language l
+                            WHERE l.lanname NOT IN ('internal', 'c', 'sql', 'plpgsql')
+                            UNION ALL
+                            SELECT 'event trigger', e.evtname FROM pg_catalog.pg_event_trigger e
+                            UNION ALL
+                            SELECT 'foreign server', s.srvname FROM pg_catalog.pg_foreign_server s
+                            UNION ALL
+                            SELECT 'foreign data wrapper', f.fdwname FROM pg_catalog.pg_foreign_data_wrapper f
+                            UNION ALL
+                            SELECT 'publication', p.pubname FROM pg_catalog.pg_publication p
+                            UNION ALL
+                            SELECT 'large object', CAST(l.oid AS text) FROM pg_catalog.pg_largeobject_metadata l
+                        ) objects LIMIT 1
+                        """)) {
+            if (result.next()) {
+                throw new SQLException("Integration tests require a new, uninitialized test database; found "
+                        + result.getString(1) + " " + result.getString(2));
+            }
+        }
+    }
+
+    static final class DatabaseLifecycleExtension implements BeforeAllCallback, AfterAllCallback {
+        private static final ExtensionContext.Namespace NAMESPACE =
+                ExtensionContext.Namespace.create(DatabaseLifecycleExtension.class);
+        private static final ThreadLocal<ExtensionContext.Store> CURRENT_RUN = new ThreadLocal<>();
+
+        @Override
+        public void beforeAll(ExtensionContext context) {
+            if (CURRENT_RUN.get() != null) {
+                throw new IllegalStateException("A test database lifecycle is already active on this thread");
+            }
+            CURRENT_RUN.set(context.getRoot().getStore(NAMESPACE));
+        }
+
+        @Override
+        public void afterAll(ExtensionContext context) {
+            CURRENT_RUN.remove();
+        }
+
+        static ExtensionContext.Store currentRun() {
+            ExtensionContext.Store store = CURRENT_RUN.get();
+            if (store == null) {
+                throw new IllegalStateException("Integration tests require a JUnit database lifecycle");
+            }
+            return store;
+        }
+    }
+
+    static void migrateTestDatabase(Flyway flyway) {
+        DatabaseBootstrap bootstrap = DatabaseLifecycleExtension.currentRun().getOrComputeIfAbsent(
+                DatabaseBootstrap.class, ignored -> new DatabaseBootstrap(flyway), DatabaseBootstrap.class);
+        if (bootstrap.flyway != flyway) {
+            flyway.migrate();
+        }
+    }
+
+    static final class DatabaseBootstrap {
+        private final Flyway flyway;
+
+        DatabaseBootstrap(Flyway flyway) {
+            this.flyway = flyway;
+            try (Connection connection = flyway.getConfiguration().getDataSource().getConnection()) {
+                verifyUninitializedDatabase(connection);
+            } catch (SQLException exception) {
+                throw new IllegalStateException("Cannot verify the disposable test database before Flyway", exception);
+            }
+            flyway.migrate();
+            try (Connection connection = flyway.getConfiguration().getDataSource().getConnection()) {
+                verifyFreshDatabase(connection);
+            } catch (SQLException exception) {
+                throw new IllegalStateException("Cannot verify the disposable test database after Flyway", exception);
+            }
+        }
     }
 
     private boolean causeContainsMessage(Throwable throwable, String expected) {
@@ -739,7 +924,8 @@ class PaymentAcceptanceIntegrationTest {
 
         @Bean
         FlywayMigrationInitializer testDatabaseFlywayInitializer(Flyway testDatabaseFlyway) {
-            return new FlywayMigrationInitializer(testDatabaseFlyway);
+            return new FlywayMigrationInitializer(testDatabaseFlyway,
+                    PaymentAcceptanceIntegrationTest::migrateTestDatabase);
         }
     }
 

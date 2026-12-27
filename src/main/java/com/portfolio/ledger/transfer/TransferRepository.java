@@ -16,6 +16,8 @@ public interface TransferRepository extends JpaRepository<Transfer, UUID> {
 
     Optional<Transfer> findByReferenceId(String referenceId);
 
+    boolean existsBySourceAccount_IdOrDestinationAccount_Id(UUID sourceId, UUID destinationId);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select t from Transfer t where t.id = :id")
     Optional<Transfer> findByIdForUpdate(@Param("id") UUID id);
