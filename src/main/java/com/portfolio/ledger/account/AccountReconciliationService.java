@@ -1,41 +1,49 @@
 package com.portfolio.ledger.account;
 
-import jakarta.persistence.EntityManager;
-import jakarta.persistence.PersistenceContext;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.TreeSet;
 import java.util.UUID;
 
 @Service
 public class AccountReconciliationService {
-    @PersistenceContext
-    private EntityManager entityManager;
+    private final ReconciliationRepository repository;
 
-    @Transactional(readOnly = true)
+    public AccountReconciliationService(ReconciliationRepository repository) {
+        this.repository = repository;
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public List<ReconciliationResult> reconcileAll() {
-        @SuppressWarnings("unchecked")
-        List<Object[]> rows = entityManager.createNativeQuery("""
-                SELECT a.id, a.balance,
-                       COALESCE(SUM(CASE WHEN le.entry_type = 'CREDIT' THEN le.amount
-                                         WHEN le.entry_type = 'DEBIT' THEN -le.amount
-                                         ELSE 0 END), 0) AS ledger_balance
-                FROM accounts a
-                LEFT JOIN ledger_entries le ON le.account_id = a.id
-                GROUP BY a.id, a.balance
-                ORDER BY a.id
-                """).getResultList();
-        return rows.stream().map(row -> {
-            BigDecimal accountBalance = (BigDecimal) row[1];
-            BigDecimal ledgerBalance = (BigDecimal) row[2];
-            return new ReconciliationResult(
-                    (UUID) row[0], accountBalance, ledgerBalance, accountBalance.compareTo(ledgerBalance) == 0);
-        }).toList();
+        return repository.findAccountSnapshots().stream().map(AccountReconciliationService::reconcile).toList();
+    }
+
+    private static ReconciliationResult reconcile(ReconciliationRepository.AccountSnapshot snapshot) {
+        boolean matches = snapshot.balanceValid()
+                && snapshot.accountBalance().compareTo(snapshot.ledgerBalance()) == 0;
+        boolean accountingIntegrity = snapshot.balanceValid()
+                && snapshot.currencyConsistent() && snapshot.accountingIssues().isEmpty();
+        TreeSet<String> issues = new TreeSet<>(snapshot.accountingIssues());
+        if (!snapshot.balanceValid()) {
+            issues.add("INVALID_ACCOUNT_BALANCE");
+        } else if (!matches) {
+            issues.add("BALANCE_MISMATCH");
+        }
+        if (!snapshot.currencyConsistent()) {
+            issues.add("CURRENCY_MISMATCH");
+        }
+        return new ReconciliationResult(
+                snapshot.accountId(), snapshot.accountBalance(), snapshot.ledgerBalance(),
+                matches && snapshot.currencyConsistent(),
+                snapshot.currencyConsistent(), accountingIntegrity, List.copyOf(issues));
     }
 
     public record ReconciliationResult(
-            UUID accountId, BigDecimal accountBalance, BigDecimal ledgerBalance, boolean reconciled) {
+            UUID accountId, BigDecimal accountBalance, BigDecimal ledgerBalance, boolean reconciled,
+            boolean currencyConsistent, boolean accountingIntegrity, List<String> reconciliationIssues) {
     }
 }

@@ -79,6 +79,80 @@ All routes use the `/api/v1` prefix. Registration and login are public; other ro
 | `GET` | `/transfers/{id}` | Transfer participant or admin |
 | `POST` | `/transfers/{id}/reverse` | Admin only |
 | `GET` | `/admin/reconciliation` | Admin only |
+| `GET` | `/admin/reconciliation/journals?page=0&size=20` | Admin only; journal-integrity issues |
+
+Account statements are ordered by entry creation time descending, then entry ID descending.
+Their existing fields are unchanged; `transferId` is null for non-transfer entries. Journal
+references are exposed without internal descriptions. Example page content:
+
+```json
+{
+  "id": "11111111-1111-1111-1111-111111111111",
+  "transferId": null,
+  "entryType": "CREDIT",
+  "amount": 100.0000,
+  "currency": "INR",
+  "createdAt": "2026-01-01T00:00:00Z",
+  "journalTransactionId": "22222222-2222-2222-2222-222222222222",
+  "journalTransactionType": "OPENING_BALANCE",
+  "journalReference": "OPENING-BALANCE-example",
+  "customerAccountId": "33333333-3333-3333-3333-333333333333"
+}
+```
+
+The existing reconciliation endpoint still returns an array. `reconciled` requires a
+valid stored balance equal to the customer ledger balance and consistent entry currencies.
+This tightens the previous numeric-only result: an account with entries in another currency
+is no longer reconciled even when its same-currency balance matches. `accountingIntegrity`
+and `currencyConsistent` remain separate indicators:
+
+```json
+[
+  {
+    "accountId": "33333333-3333-3333-3333-333333333333",
+    "accountBalance": 100.0000,
+    "ledgerBalance": 100.0000,
+    "reconciled": true,
+    "currencyConsistent": true,
+    "accountingIntegrity": true,
+    "reconciliationIssues": []
+  }
+]
+```
+
+Only finite entries in the account's currency contribute to `ledgerBalance`; a PostgreSQL
+numeric `NaN` is excluded and reported as invalid. If another currency is present,
+`reconciled`, `currencyConsistent` and `accountingIntegrity` are false, even if the numeric
+comparison is true. Amounts in different currencies are never added together. An account
+whose stored balance is PostgreSQL numeric `NaN` has `accountBalance: null`, `reconciled: false`,
+`accountingIntegrity: false`, and an `INVALID_ACCOUNT_BALANCE` reconciliation issue.
+
+The journal endpoint returns a Spring `Page` of affected subjects. For example, its
+`content` can contain:
+
+```json
+{
+  "subjectType": "JOURNAL",
+  "subjectId": "22222222-2222-2222-2222-222222222222",
+  "journalType": "TRANSFER",
+  "currency": "INR",
+  "entryCount": 2,
+  "debitTotal": 25.0000,
+  "creditTotal": 20.0000,
+  "accountIds": ["33333333-3333-3333-3333-333333333333"],
+  "issues": ["UNBALANCED", "INVALID_TRANSFER_ENTRIES"]
+}
+```
+
+Subjects can also be `TRANSFER` or `LEDGER_ENTRY` when an issue is not attributable to
+a journal. Totals include only entries in the journal currency; a currency mismatch is
+reported separately. Issue classification, ordering, pagination and total counting run
+in SQL; Java rechecks the returned page against the journal validation rules. Pages are
+bounded to 100 records, but classification and counting can still scan persisted data.
+Reads are performed in a
+read-only repeatable-read transaction when the service starts the transaction. Separate
+page requests can observe different snapshots. Reconciliation reports discrepancies; it
+does not repair records or prove that an entirely absent business event occurred.
 
 Example transfer:
 
@@ -118,10 +192,13 @@ mvn clean test
 The PostgreSQL acceptance suite covers idempotency retries/conflicts, concurrent overspending, rollback, reversals, authorization, and reconciliation. It runs against a separately installed PostgreSQL instance when the following test-only environment variables are set:
 
 ```powershell
-$env:PAYMENT_LEDGER_TEST_DATABASE_URL = "jdbc:postgresql://localhost:5432/payment_ledger_test"
+$env:PAYMENT_LEDGER_TEST_DATABASE_URL = "jdbc:postgresql://localhost:5432/payment_ledger_v6_test"
 $env:PAYMENT_LEDGER_TEST_DATABASE_USERNAME = "payment_ledger_test"
 $env:PAYMENT_LEDGER_TEST_DATABASE_PASSWORD = "<test-database-password>"
 mvn clean test
 ```
 
-Create `payment_ledger_test` as a dedicated disposable database before running the suite; the tests truncate its tables. When `PAYMENT_LEDGER_TEST_DATABASE_URL` is unset, only unit tests run. The acceptance tests verify PostgreSQL migrations, locking, and transaction behavior against your installed database.
+Create `payment_ledger_v6_test` as a dedicated disposable database owned by the test user
+before running the suite; the tests truncate its tables. The suite validates the database
+and user on each borrowed connection. When `PAYMENT_LEDGER_TEST_DATABASE_URL` is unset,
+the PostgreSQL tests are explicitly skipped.

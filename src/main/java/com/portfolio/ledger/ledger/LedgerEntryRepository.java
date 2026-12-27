@@ -50,7 +50,9 @@ public class LedgerEntryRepository {
     public org.springframework.data.domain.Page<LedgerEntry> findPageByAccountId(
             UUID accountId, org.springframework.data.domain.Pageable pageable) {
         var query = entityManager.createQuery(
-                "select e from LedgerEntry e where e.account.id = :accountId order by e.createdAt desc, e.id desc",
+                "select e from LedgerEntry e join fetch e.journalTransaction "
+                        + "left join fetch e.transfer "
+                        + "where e.account.id = :accountId order by e.createdAt desc, e.id desc",
                 LedgerEntry.class);
         query.setParameter("accountId", accountId);
         query.setFirstResult(Math.toIntExact(pageable.getOffset()));

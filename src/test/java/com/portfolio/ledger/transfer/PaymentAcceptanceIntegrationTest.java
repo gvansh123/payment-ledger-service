@@ -4,6 +4,7 @@ import com.portfolio.ledger.account.Account;
 import com.portfolio.ledger.account.AccountRepository;
 import com.portfolio.ledger.account.AccountService;
 import com.portfolio.ledger.account.AccountReconciliationService;
+import com.portfolio.ledger.account.JournalReconciliationService;
 import com.portfolio.ledger.auth.UserPrincipal;
 import com.portfolio.ledger.exception.ConflictException;
 import com.portfolio.ledger.exception.ForbiddenException;
@@ -24,6 +25,7 @@ import com.portfolio.ledger.user.UserRole;
 import com.zaxxer.hikari.HikariDataSource;
 import jakarta.persistence.EntityManagerFactory;
 import org.flywaydb.core.Flyway;
+import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -44,6 +46,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
 import org.springframework.core.env.Environment;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DelegatingDataSource;
@@ -81,6 +84,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -123,6 +127,10 @@ class PaymentAcceptanceIntegrationTest {
     AccountService accountService;
     @Autowired
     AccountReconciliationService reconciliationService;
+    @Autowired
+    JournalReconciliationService journalReconciliationService;
+    @Autowired
+    EntityManagerFactory entityManagerFactory;
 
     @BeforeEach
     void clearDatabase() {
@@ -298,6 +306,9 @@ class PaymentAcceptanceIntegrationTest {
         assertEquals(originalEntries.stream().map(LedgerEntry::getId).toList(),
                 ledgerEntryRepository.findAllByTransfer_IdOrderByCreatedAtAsc(originalTransferId)
                         .stream().map(LedgerEntry::getId).toList());
+        assertTrue(journalReconciliationService.reconcile(PageRequest.of(0, 20)).isEmpty());
+        assertTrue(reconciliationService.reconcileAll().stream()
+                .allMatch(AccountReconciliationService.ReconciliationResult::accountingIntegrity));
     }
 
     @Test
@@ -357,6 +368,250 @@ class PaymentAcceptanceIntegrationTest {
 
         assertFalse(results.isEmpty());
         assertTrue(results.stream().allMatch(AccountReconciliationService.ReconciliationResult::reconciled));
+        assertTrue(results.stream().allMatch(AccountReconciliationService.ReconciliationResult::accountingIntegrity));
+        assertTrue(journalReconciliationService.reconcile(PageRequest.of(0, 20)).isEmpty());
+    }
+
+    @Test
+    void statementsIncludeOpeningAndTransferEntriesAcrossPages() {
+        User user = createUser(UserRole.CUSTOMER);
+        Account source = createAccount(user);
+        Account destination = createAccount(user);
+        fundForTest(source, user, new BigDecimal("100.0000"));
+        transferService.create(UserPrincipal.from(user), "statement-1", request(source, destination, "10"));
+        transferService.create(UserPrincipal.from(user), "statement-2", request(source, destination, "10"));
+
+        var statistics = entityManagerFactory.unwrap(SessionFactory.class).getStatistics();
+        boolean statisticsWereEnabled = statistics.isStatisticsEnabled();
+        statistics.setStatisticsEnabled(true);
+        statistics.clear();
+        org.springframework.data.domain.Page<AccountService.StatementEntry> first;
+        try {
+            first = accountService.statement(UserPrincipal.from(user), source.getId().toString(), PageRequest.of(0, 2));
+            assertTrue(statistics.getPrepareStatementCount() <= 4, "Statement query should not fetch each journal");
+        } finally {
+            statistics.setStatisticsEnabled(statisticsWereEnabled);
+        }
+        var second = accountService.statement(UserPrincipal.from(user), source.getId().toString(), PageRequest.of(1, 2));
+        List<AccountService.StatementEntry> entries = new ArrayList<>(first.getContent());
+        entries.addAll(second.getContent());
+
+        assertEquals(3, first.getTotalElements());
+        assertEquals(3, entries.size());
+        assertTrue(entries.stream().allMatch(entry -> entry.customerAccountId().equals(source.getId())
+                && entry.journalTransactionId() != null && entry.journalReference() != null));
+        assertEquals(1, entries.stream().filter(entry -> entry.transferId() == null
+                && entry.journalTransactionType() == JournalTransactionType.OPENING_BALANCE).count());
+        assertEquals(2, entries.stream().filter(entry -> entry.transferId() != null
+                && entry.journalTransactionType() == JournalTransactionType.TRANSFER).count());
+        for (int i = 1; i < entries.size(); i++) {
+            var previous = entries.get(i - 1);
+            var current = entries.get(i);
+            assertTrue(previous.createdAt().isAfter(current.createdAt())
+                    || previous.createdAt().equals(current.createdAt())
+                    && previous.id().toString().compareTo(current.id().toString()) > 0);
+        }
+        User other = createUser(UserRole.CUSTOMER);
+        assertThrows(ForbiddenException.class, () -> accountService.statement(
+                UserPrincipal.from(other), source.getId().toString(), PageRequest.of(0, 2)));
+    }
+
+    @Test
+    void statementUsesEntryIdToBreakTimestampTiesAcrossPages() {
+        User user = createUser(UserRole.CUSTOMER);
+        Account source = createAccount(user);
+        Account destination = createAccount(user);
+        UUID lowerEntryId = UUID.fromString("00000000-0000-0000-0000-000000000001");
+        UUID higherEntryId = UUID.fromString("00000000-0000-0000-0000-000000000002");
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            for (UUID entryId : List.of(lowerEntryId, higherEntryId)) {
+                UUID journalId = UUID.randomUUID();
+                UUID transferId = UUID.randomUUID();
+                jdbcTemplate.update("""
+                        INSERT INTO journal_transactions (id, reference_id, transaction_type, currency)
+                        VALUES (?, ?, 'TRANSFER', 'INR')
+                        """, journalId, "tie-journal-" + journalId);
+                jdbcTemplate.update("""
+                        INSERT INTO transfers (id, reference_id, source_account_id, destination_account_id,
+                            amount, currency, status, initiated_by, journal_transaction_id)
+                        VALUES (?, ?, ?, ?, 1.0000, 'INR', 'SUCCESS', ?, ?)
+                        """, transferId, "tie-transfer-" + transferId,
+                        source.getId(), destination.getId(), user.getId(), journalId);
+                jdbcTemplate.update("""
+                        INSERT INTO ledger_entries
+                            (id, journal_transaction_id, transfer_id, account_id, entry_type, amount, currency, created_at)
+                        VALUES (?, ?, ?, ?, 'DEBIT', 1.0000, 'INR', TIMESTAMPTZ '2026-01-01 00:00:00+00'),
+                               (?, ?, ?, ?, 'CREDIT', 1.0000, 'INR', TIMESTAMPTZ '2026-01-01 00:00:00+00')
+                        """, entryId, journalId, transferId, source.getId(),
+                        UUID.randomUUID(), journalId, transferId, destination.getId());
+            }
+            assertEquals(higherEntryId, accountService.statement(
+                    UserPrincipal.from(user), source.getId().toString(), PageRequest.of(0, 1))
+                    .getContent().getFirst().id());
+            assertEquals(lowerEntryId, accountService.statement(
+                    UserPrincipal.from(user), source.getId().toString(), PageRequest.of(1, 1))
+                    .getContent().getFirst().id());
+            status.setRollbackOnly();
+        });
+    }
+
+    @Test
+    void reconciliationSeparatelyReportsBalanceMismatchAndEmptyAccounts() {
+        User user = createUser(UserRole.CUSTOMER);
+        Account account = createAccount(user);
+        Account empty = createAccount(user);
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            jdbcTemplate.update("UPDATE accounts SET balance = 10.0000 WHERE id = ?", account.getId());
+            var results = reconciliationService.reconcileAll();
+            var mismatch = results.stream().filter(result -> result.accountId().equals(account.getId()))
+                    .findFirst().orElseThrow();
+            var emptyResult = results.stream().filter(result -> result.accountId().equals(empty.getId()))
+                    .findFirst().orElseThrow();
+            assertFalse(mismatch.reconciled());
+            assertTrue(mismatch.accountingIntegrity());
+            assertTrue(mismatch.reconciliationIssues().contains("BALANCE_MISMATCH"));
+            assertTrue(emptyResult.reconciled());
+            assertTrue(emptyResult.accountingIntegrity());
+            status.setRollbackOnly();
+        });
+    }
+
+    @Test
+    void reconciliationReportsNanBalanceWithoutHidingOtherAccounts() {
+        User user = createUser(UserRole.CUSTOMER);
+        Account invalid = createAccount(user);
+        Account empty = createAccount(user);
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            jdbcTemplate.update("UPDATE accounts SET balance = CAST('NaN' AS numeric) WHERE id = ?", invalid.getId());
+            var results = reconciliationService.reconcileAll();
+            var invalidResult = results.stream().filter(result -> result.accountId().equals(invalid.getId()))
+                    .findFirst().orElseThrow();
+            var emptyResult = results.stream().filter(result -> result.accountId().equals(empty.getId()))
+                    .findFirst().orElseThrow();
+            assertNull(invalidResult.accountBalance());
+            assertFalse(invalidResult.reconciled());
+            assertFalse(invalidResult.accountingIntegrity());
+            assertTrue(invalidResult.reconciliationIssues().contains("INVALID_ACCOUNT_BALANCE"));
+            assertTrue(emptyResult.reconciled());
+            assertTrue(emptyResult.accountingIntegrity());
+            status.setRollbackOnly();
+        });
+    }
+
+    @Test
+    void reconciliationDetectsDeferredUnbalancedOpeningJournalAndPaginatesIssues() {
+        User user = createUser(UserRole.CUSTOMER);
+        Account firstAccount = createAccount(user);
+        Account secondAccount = createAccount(user);
+        GeneralLedgerAccount equity = generalLedgerAccountRepository
+                .findByAccountCodeAndCurrency("OPENING_BALANCE_EQUITY_INR", "INR")
+                .orElseGet(() -> generalLedgerAccountRepository.saveAndFlush(new GeneralLedgerAccount(
+                        "OPENING_BALANCE_EQUITY_INR", "Opening Balance Equity (INR)",
+                        GeneralLedgerAccountType.EQUITY, "INR")));
+        UUID firstJournal = UUID.randomUUID();
+        UUID secondJournal = UUID.randomUUID();
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            for (var pair : List.of(Map.entry(firstJournal, firstAccount.getId()),
+                    Map.entry(secondJournal, secondAccount.getId()))) {
+                jdbcTemplate.update("""
+                        INSERT INTO journal_transactions
+                            (id, reference_id, transaction_type, currency, opening_balance_account_id)
+                        VALUES (?, ?, 'OPENING_BALANCE', 'INR', ?)
+                        """, pair.getKey(), "unbalanced-" + pair.getKey(), pair.getValue());
+                jdbcTemplate.update("""
+                        INSERT INTO ledger_entries
+                            (journal_transaction_id, account_id, entry_type, amount, currency)
+                        VALUES (?, ?, 'CREDIT', 1.0000, 'INR')
+                        """, pair.getKey(), pair.getValue());
+                jdbcTemplate.update("""
+                        INSERT INTO ledger_entries
+                            (journal_transaction_id, general_ledger_account_id, entry_type, amount, currency)
+                        VALUES (?, ?, 'DEBIT', 2.0000, 'INR')
+                        """, pair.getKey(), equity.getId());
+            }
+            var first = journalReconciliationService.reconcile(PageRequest.of(0, 1));
+            var second = journalReconciliationService.reconcile(PageRequest.of(1, 1));
+            var beyondLast = journalReconciliationService.reconcile(PageRequest.of(2, 1));
+            assertEquals(2, first.getTotalElements());
+            assertEquals(2, beyondLast.getTotalElements());
+            assertTrue(beyondLast.isEmpty());
+            assertEquals(1, first.getNumberOfElements());
+            assertEquals(1, second.getNumberOfElements());
+            assertNotEquals(first.getContent().getFirst().subjectId(), second.getContent().getFirst().subjectId());
+            assertTrue(first.getContent().getFirst().issues().contains("UNBALANCED"));
+            assertTrue(first.getContent().getFirst().issues().contains("INVALID_OPENING_BALANCE"));
+            status.setRollbackOnly();
+        });
+    }
+
+    @Test
+    void reconciliationDetectsDeferredTransferEntryMismatch() {
+        User user = createUser(UserRole.CUSTOMER);
+        Account source = createAccount(user);
+        Account destination = createAccount(user);
+        UUID journalId = UUID.randomUUID();
+        UUID transferId = UUID.randomUUID();
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            jdbcTemplate.update("""
+                    INSERT INTO journal_transactions (id, reference_id, transaction_type, currency)
+                    VALUES (?, ?, 'TRANSFER', 'INR')
+                    """, journalId, "bad-journal-" + journalId);
+            jdbcTemplate.update("""
+                    INSERT INTO transfers (id, reference_id, source_account_id, destination_account_id,
+                        amount, currency, status, initiated_by, journal_transaction_id)
+                    VALUES (?, ?, ?, ?, 3.0000, 'INR', 'SUCCESS', ?, ?)
+                    """, transferId, "bad-transfer-" + transferId,
+                    source.getId(), destination.getId(), user.getId(), journalId);
+            jdbcTemplate.update("""
+                    INSERT INTO ledger_entries (journal_transaction_id, transfer_id, account_id, entry_type, amount, currency)
+                    VALUES (?, ?, ?, 'DEBIT', 2.0000, 'INR'), (?, ?, ?, 'CREDIT', 2.0000, 'INR')
+                    """, journalId, transferId, source.getId(), journalId, transferId, destination.getId());
+            var page = journalReconciliationService.reconcile(PageRequest.of(0, 20));
+            assertTrue(page.getContent().stream().anyMatch(issue -> issue.subjectId().equals(journalId)
+                    && issue.issues().contains("INVALID_TRANSFER_ENTRIES")));
+            assertTrue(reconciliationService.reconcileAll().stream()
+                    .filter(result -> result.accountId().equals(source.getId()))
+                    .anyMatch(result -> !result.accountingIntegrity()
+                            && result.reconciliationIssues().contains("INVALID_TRANSFER_ENTRIES")));
+            status.setRollbackOnly();
+        });
+    }
+
+    @Test
+    void reconciliationDoesNotSumAnotherCurrencyIntoAnAccountBalance() {
+        User user = createUser(UserRole.CUSTOMER);
+        Account account = createAccount(user);
+        GeneralLedgerAccount equity = generalLedgerAccountRepository
+                .findByAccountCodeAndCurrency("OPENING_BALANCE_EQUITY_USD", "USD")
+                .orElseGet(() -> generalLedgerAccountRepository.saveAndFlush(new GeneralLedgerAccount(
+                        "OPENING_BALANCE_EQUITY_USD", "Opening Balance Equity (USD)",
+                        GeneralLedgerAccountType.EQUITY, "USD")));
+        UUID journalId = UUID.randomUUID();
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            jdbcTemplate.update("""
+                    INSERT INTO journal_transactions
+                        (id, reference_id, transaction_type, currency, opening_balance_account_id)
+                    VALUES (?, ?, 'OPENING_BALANCE', 'USD', ?)
+                    """, journalId, "currency-mismatch-" + journalId, account.getId());
+            jdbcTemplate.update("""
+                    INSERT INTO ledger_entries
+                        (journal_transaction_id, account_id, entry_type, amount, currency)
+                    VALUES (?, ?, 'CREDIT', 1.0000, 'USD')
+                    """, journalId, account.getId());
+            jdbcTemplate.update("""
+                    INSERT INTO ledger_entries
+                        (journal_transaction_id, general_ledger_account_id, entry_type, amount, currency)
+                    VALUES (?, ?, 'DEBIT', 1.0000, 'USD')
+                    """, journalId, equity.getId());
+            var result = reconciliationService.reconcileAll().stream()
+                    .filter(item -> item.accountId().equals(account.getId())).findFirst().orElseThrow();
+            assertEquals(0, result.ledgerBalance().compareTo(BigDecimal.ZERO));
+            assertFalse(result.reconciled());
+            assertFalse(result.currencyConsistent());
+            assertFalse(result.accountingIntegrity());
+            assertTrue(result.reconciliationIssues().contains("CURRENCY_MISMATCH"));
+            status.setRollbackOnly();
+        });
     }
 
     private User createUser(UserRole role) {

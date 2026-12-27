@@ -120,11 +120,17 @@ public class AccountService {
             com.portfolio.ledger.ledger.LedgerEntryType entryType,
             java.math.BigDecimal amount,
             String currency,
-            java.time.Instant createdAt) {
+            java.time.Instant createdAt,
+            UUID journalTransactionId,
+            com.portfolio.ledger.ledger.JournalTransactionType journalTransactionType,
+            String journalReference,
+            UUID customerAccountId) {
         static StatementEntry from(LedgerEntry entry) {
             return new StatementEntry(
-                    entry.getId(), entry.getTransfer().getId(), entry.getEntryType(),
-                    entry.getAmount(), entry.getCurrency(), entry.getCreatedAt());
+                    entry.getId(), entry.getTransfer() == null ? null : entry.getTransfer().getId(),
+                    entry.getEntryType(), entry.getAmount(), entry.getCurrency(), entry.getCreatedAt(),
+                    entry.getJournalTransaction().getId(), entry.getJournalTransaction().getTransactionType(),
+                    entry.getJournalTransaction().getReferenceId(), entry.getAccount().getId());
         }
     }
 }
