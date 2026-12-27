@@ -28,6 +28,16 @@ public class LedgerEntryRepository {
     }
 
     @Transactional(readOnly = true)
+    public List<LedgerEntry> findAllByJournalTransaction_IdOrderByCreatedAtAsc(UUID journalTransactionId) {
+        return entityManager.createQuery(
+                        "select e from LedgerEntry e where e.journalTransaction.id = :journalTransactionId "
+                                + "order by e.createdAt asc",
+                        LedgerEntry.class)
+                .setParameter("journalTransactionId", journalTransactionId)
+                .getResultList();
+    }
+
+    @Transactional(readOnly = true)
     public List<LedgerEntry> findAllByAccount_IdOrderByCreatedAtDesc(UUID accountId) {
         return entityManager.createQuery(
                         "select e from LedgerEntry e where e.account.id = :accountId order by e.createdAt desc",

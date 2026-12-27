@@ -11,50 +11,96 @@ import com.portfolio.ledger.idempotency.IdempotencyRecordRepository;
 import com.portfolio.ledger.ledger.LedgerEntry;
 import com.portfolio.ledger.ledger.LedgerEntryRepository;
 import com.portfolio.ledger.ledger.LedgerEntryType;
+import com.portfolio.ledger.ledger.GeneralLedgerAccount;
+import com.portfolio.ledger.ledger.GeneralLedgerAccountRepository;
+import com.portfolio.ledger.ledger.GeneralLedgerAccountType;
+import com.portfolio.ledger.ledger.JournalPostingService;
+import com.portfolio.ledger.ledger.JournalTransaction;
+import com.portfolio.ledger.ledger.JournalTransactionRepository;
+import com.portfolio.ledger.ledger.JournalTransactionType;
 import com.portfolio.ledger.user.User;
 import com.portfolio.ledger.user.UserRepository;
 import com.portfolio.ledger.user.UserRole;
+import com.zaxxer.hikari.HikariDataSource;
+import jakarta.persistence.EntityManagerFactory;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.AnnotatedBeanDefinition;
+import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
+import org.springframework.boot.autoconfigure.flyway.FlywayMigrationInitializer;
+import org.springframework.boot.autoconfigure.orm.jpa.EntityManagerFactoryBuilderCustomizer;
+import org.springframework.boot.autoconfigure.orm.jpa.HibernatePropertiesCustomizer;
+import org.springframework.boot.context.properties.bind.Bindable;
+import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.orm.jpa.EntityManagerFactoryBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.ApplicationContextInitializer;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
+import org.springframework.core.env.Environment;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DelegatingDataSource;
+import org.springframework.orm.jpa.JpaVendorAdapter;
+import org.springframework.orm.jpa.persistenceunit.PersistenceUnitManager;
+import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
+import java.net.URI;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import javax.sql.DataSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
-@EnabledIfEnvironmentVariable(named = "PAYMENT_LEDGER_TEST_DATABASE_URL", matches = "jdbc:postgresql:.+")
+@ContextConfiguration(initializers = PaymentAcceptanceIntegrationTest.DatabaseTargetInitializer.class)
+@Import(PaymentAcceptanceIntegrationTest.TestDatabaseConfiguration.class)
+@EnabledIfEnvironmentVariable(named = "PAYMENT_LEDGER_TEST_DATABASE_URL", matches = ".+",
+        disabledReason = "PostgreSQL integration tests skipped: PAYMENT_LEDGER_TEST_DATABASE_URL is not set")
 class PaymentAcceptanceIntegrationTest {
     @DynamicPropertySource
     static void databaseProperties(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.url", () -> System.getenv("PAYMENT_LEDGER_TEST_DATABASE_URL"));
-        registry.add("spring.datasource.username", () -> System.getenv("PAYMENT_LEDGER_TEST_DATABASE_USERNAME"));
-        registry.add("spring.datasource.password", () -> System.getenv("PAYMENT_LEDGER_TEST_DATABASE_PASSWORD"));
+        registry.add("spring.jpa.hibernate.ddl-auto", () -> "validate");
         registry.add("app.jwt.secret", () -> java.util.Base64.getEncoder().encodeToString(
                 "0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.UTF_8)));
     }
 
     @Autowired
     JdbcTemplate jdbcTemplate;
+    @Autowired
+    PlatformTransactionManager transactionManager;
     @Autowired
     UserRepository userRepository;
     @Autowired
@@ -63,6 +109,12 @@ class PaymentAcceptanceIntegrationTest {
     TransferRepository transferRepository;
     @Autowired
     LedgerEntryRepository ledgerEntryRepository;
+    @Autowired
+    JournalTransactionRepository journalTransactionRepository;
+    @Autowired
+    GeneralLedgerAccountRepository generalLedgerAccountRepository;
+    @Autowired
+    JournalPostingService journalPostingService;
     @Autowired
     IdempotencyRecordRepository idempotencyRepository;
     @Autowired
@@ -74,10 +126,7 @@ class PaymentAcceptanceIntegrationTest {
 
     @BeforeEach
     void clearDatabase() {
-        jdbcTemplate.execute("""
-                TRUNCATE TABLE audit_logs, idempotency_records, ledger_entries, transfers, accounts, users
-                RESTART IDENTITY CASCADE
-                """);
+        truncateDatabase(jdbcTemplate);
     }
 
     @Test
@@ -97,7 +146,7 @@ class PaymentAcceptanceIntegrationTest {
         assertTrue(responses.stream().allMatch(response -> response.body().id().equals(transferId)));
         assertEquals(2, ledgerEntryRepository.findAllByTransfer_IdOrderByCreatedAtAsc(transferId).size());
         assertEquals(1, idempotencyRepository.count());
-        assertEquals(2, transferRepository.count()); // One fixture funding transfer plus one posted transfer.
+        assertEquals(1, transferRepository.count());
     }
 
     @Test
@@ -174,6 +223,9 @@ class PaymentAcceptanceIntegrationTest {
         BigDecimal originalSource = reload(source).getBalance();
         BigDecimal originalDestination = reload(destination).getBalance();
         long originalTransferCount = transferRepository.count();
+        long originalJournalCount = journalTransactionRepository.count();
+        long originalLedgerEntryCount = jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM ledger_entries", Long.class);
         jdbcTemplate.execute("""
                 CREATE FUNCTION reject_test_ledger_insert() RETURNS trigger AS $$
                 BEGIN
@@ -199,6 +251,9 @@ class PaymentAcceptanceIntegrationTest {
         assertEquals(originalSource, reload(source).getBalance());
         assertEquals(originalDestination, reload(destination).getBalance());
         assertEquals(originalTransferCount, transferRepository.count());
+        assertEquals(originalJournalCount, journalTransactionRepository.count());
+        assertEquals(originalLedgerEntryCount,
+                jdbcTemplate.queryForObject("SELECT count(*) FROM ledger_entries", Long.class));
     }
 
     @Test
@@ -210,20 +265,70 @@ class PaymentAcceptanceIntegrationTest {
         fundForTest(source, customer, new BigDecimal("1000.0000"));
         TransferService.TransferResult original = transferService.create(
                 UserPrincipal.from(customer), "reverse-source", request(source, destination, "150"));
+        UUID originalTransferId = original.body().id();
+        UUID originalJournalId = journalIdForTransfer(originalTransferId);
+        JournalTransaction originalJournalBefore =
+                journalTransactionRepository.findById(originalJournalId).orElseThrow();
+        UUID originalJournalActorIdBefore = journalActorId(originalJournalId);
         List<LedgerEntry> originalEntries =
-                ledgerEntryRepository.findAllByTransfer_IdOrderByCreatedAtAsc(original.body().id());
+                ledgerEntryRepository.findAllByTransfer_IdOrderByCreatedAtAsc(originalTransferId);
 
         TransferService.TransferResult reversal =
-                transferService.reverse(UserPrincipal.from(admin), original.body().id());
+                transferService.reverse(UserPrincipal.from(admin), originalTransferId);
+        UUID reversalJournalId = journalIdForTransfer(reversal.body().id());
+        JournalTransaction originalJournalAfter =
+                journalTransactionRepository.findById(originalJournalId).orElseThrow();
+        UUID originalJournalActorIdAfter = journalActorId(originalJournalId);
+        JournalTransaction reversalJournal =
+                journalTransactionRepository.findById(reversalJournalId).orElseThrow();
 
         assertEquals(new BigDecimal("1000.0000"), reload(source).getBalance());
         assertEquals(new BigDecimal("0.0000"), reload(destination).getBalance());
         assertEquals(TransferStatus.REVERSED,
-                transferRepository.findById(original.body().id()).orElseThrow().getStatus());
+                transferRepository.findById(originalTransferId).orElseThrow().getStatus());
+        assertNotEquals(originalJournalId, reversalJournalId);
+        assertEquals(JournalTransactionType.REVERSAL, reversalJournal.getTransactionType());
+        assertEquals(originalJournalBefore.getReferenceId(), originalJournalAfter.getReferenceId());
+        assertEquals(originalJournalBefore.getTransactionType(), originalJournalAfter.getTransactionType());
+        assertEquals(originalJournalBefore.getDescription(), originalJournalAfter.getDescription());
+        assertEquals(originalJournalBefore.getCurrency(), originalJournalAfter.getCurrency());
+        assertEquals(originalJournalBefore.getCreatedAt(), originalJournalAfter.getCreatedAt());
+        assertEquals(originalJournalActorIdBefore, originalJournalActorIdAfter);
         assertEquals(2, ledgerEntryRepository.findAllByTransfer_IdOrderByCreatedAtAsc(reversal.body().id()).size());
         assertEquals(originalEntries.stream().map(LedgerEntry::getId).toList(),
-                ledgerEntryRepository.findAllByTransfer_IdOrderByCreatedAtAsc(original.body().id())
+                ledgerEntryRepository.findAllByTransfer_IdOrderByCreatedAtAsc(originalTransferId)
                         .stream().map(LedgerEntry::getId).toList());
+    }
+
+    @Test
+    void openingBalanceJournalCannotBeAssociatedWithTransfer() {
+        User user = createUser(UserRole.CUSTOMER);
+        Account source = createAccount(user);
+        Account destination = createAccount(user);
+        UUID journalId = UUID.randomUUID();
+        UUID transferId = UUID.randomUUID();
+
+        RuntimeException exception = assertThrows(RuntimeException.class, () ->
+                new TransactionTemplate(transactionManager).execute(status -> {
+                    jdbcTemplate.update("""
+                            INSERT INTO journal_transactions (
+                                id, reference_id, transaction_type, currency, opening_balance_account_id
+                            )
+                            VALUES (?, ?, 'OPENING_BALANCE', 'INR', ?)
+                            """, journalId, "opening-test-" + journalId, source.getId());
+                    jdbcTemplate.update("""
+                            INSERT INTO transfers (
+                                id, reference_id, source_account_id, destination_account_id,
+                                amount, currency, status, initiated_by, journal_transaction_id
+                            )
+                            VALUES (?, ?, ?, ?, 1.0000, 'INR', 'SUCCESS', ?, ?)
+                            """, transferId, "transfer-test-" + transferId,
+                            source.getId(), destination.getId(), user.getId(), journalId);
+                    return null;
+                }));
+
+        assertTrue(causeContainsMessage(exception, "cannot be associated with a transfer"),
+                exception.toString());
     }
 
     @Test
@@ -267,13 +372,24 @@ class PaymentAcceptanceIntegrationTest {
 
     private void fundForTest(Account account, User user, BigDecimal amount) {
         // Test-only opening funds; production has no funding endpoint in the specification.
-        Account counterparty = createAccount(user);
-        account.credit(amount);
-        accountRepository.saveAndFlush(account);
-        Transfer funding = transferRepository.saveAndFlush(new Transfer(
-                "FUND-" + UUID.randomUUID(), account, counterparty, amount, "INR", user));
-        ledgerEntryRepository.saveAll(List.of(
-                new LedgerEntry(funding, account, LedgerEntryType.CREDIT, amount, "INR")));
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            Account managedAccount = accountRepository.findById(account.getId()).orElseThrow();
+            managedAccount.credit(amount);
+            accountRepository.saveAndFlush(managedAccount);
+            String accountCode = "OPENING_BALANCE_EQUITY_INR";
+            GeneralLedgerAccount equity = generalLedgerAccountRepository
+                    .findByAccountCodeAndCurrency(accountCode, "INR")
+                    .orElseGet(() -> generalLedgerAccountRepository.saveAndFlush(new GeneralLedgerAccount(
+                            accountCode, "Opening Balance Equity (INR)", GeneralLedgerAccountType.EQUITY, "INR")));
+            JournalTransaction journal = journalTransactionRepository.saveAndFlush(new JournalTransaction(
+                    "TEST-OPENING-BALANCE-" + UUID.randomUUID(), JournalTransactionType.OPENING_BALANCE,
+                    "Test opening balance", "INR", user, managedAccount));
+            List<LedgerEntry> entries = List.of(
+                    new LedgerEntry(journal, null, managedAccount, null, LedgerEntryType.CREDIT, amount, "INR"),
+                    new LedgerEntry(journal, null, null, equity, LedgerEntryType.DEBIT, amount, "INR"));
+            journalPostingService.validate(journal, entries);
+            ledgerEntryRepository.saveAll(entries);
+        });
     }
 
     private TransferRequest request(Account source, Account destination, String amount) {
@@ -283,5 +399,259 @@ class PaymentAcceptanceIntegrationTest {
 
     private Account reload(Account account) {
         return accountRepository.findById(account.getId()).orElseThrow();
+    }
+
+    private UUID journalIdForTransfer(UUID transferId) {
+        return jdbcTemplate.queryForObject(
+                "SELECT journal_transaction_id FROM transfers WHERE id = ?", UUID.class, transferId);
+    }
+
+    private UUID journalActorId(UUID journalId) {
+        return jdbcTemplate.queryForObject(
+                "SELECT actor_id FROM journal_transactions WHERE id = ?", UUID.class, journalId);
+    }
+
+    static void truncateDatabase(JdbcTemplate template) {
+        template.execute((ConnectionCallback<Void>) connection -> {
+            verifyConnection(connection);
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("""
+                        TRUNCATE TABLE audit_logs, idempotency_records, ledger_entries, transfers, accounts, users
+                        RESTART IDENTITY CASCADE
+                        """);
+            }
+            return null;
+        });
+    }
+
+    private boolean causeContainsMessage(Throwable throwable, String expected) {
+        for (Throwable cause = throwable; cause != null; cause = cause.getCause()) {
+            if (cause.getMessage() != null && cause.getMessage().contains(expected)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static final class DatabaseTargetInitializer
+            implements ApplicationContextInitializer<ConfigurableApplicationContext> {
+        @Override
+        public void initialize(ConfigurableApplicationContext applicationContext) {
+            TestDatabaseTarget.fromEnvironment();
+            rejectUnsafeConfiguration(applicationContext.getEnvironment());
+            applicationContext.addBeanFactoryPostProcessor(beanFactory ->
+                    rejectAlternativeDatabaseBeans(beanFactory, applicationContext.getEnvironment()));
+        }
+    }
+
+    static void rejectUnsafeConfiguration(Environment environment) {
+        Binder binder = Binder.get(environment);
+        if (binder.bind("spring.datasource.jndi-name", String.class).isBound()) {
+            throw new IllegalStateException("JNDI datasources are not permitted in integration tests");
+        }
+        Map<String, String> jpaProperties = binder.bind(
+                "spring.jpa.properties", Bindable.mapOf(String.class, String.class)).orElse(Map.of());
+        for (String name : jpaProperties.keySet()) {
+            String normalized = name.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
+            if (!normalized.equals("hibernatejdbctimezone")) {
+                throw new IllegalStateException("External JPA properties are not permitted: " + name);
+            }
+        }
+    }
+
+    @TestConfiguration(proxyBeanMethods = false)
+    static class TestDatabaseConfiguration {
+        @Bean(destroyMethod = "close")
+        @Primary
+        GuardedDataSource testDatabaseDataSource() {
+            TestDatabaseTarget target = TestDatabaseTarget.fromEnvironment();
+            HikariDataSource pool = new HikariDataSource();
+            pool.setJdbcUrl(target.url());
+            pool.setUsername(target.username());
+            pool.setPassword(target.password());
+            return new GuardedDataSource(pool);
+        }
+
+        @Bean
+        JdbcTemplate testDatabaseJdbcTemplate(GuardedDataSource dataSource) {
+            return new JdbcTemplate(dataSource);
+        }
+
+        @Bean
+        Flyway testDatabaseFlyway(GuardedDataSource dataSource) {
+            return Flyway.configure().dataSource(dataSource).load();
+        }
+
+        @Bean
+        FlywayMigrationInitializer testDatabaseFlywayInitializer(Flyway testDatabaseFlyway) {
+            return new FlywayMigrationInitializer(testDatabaseFlyway);
+        }
+    }
+
+    static void rejectAlternativeDatabaseBeans(ConfigurableListableBeanFactory beanFactory, Environment environment) {
+        rejectUnsafeConfiguration(environment);
+        requireOnlyBean(beanFactory, DataSource.class, "testDatabaseDataSource", "datasource");
+        requireOnlyBean(beanFactory, JdbcTemplate.class, "testDatabaseJdbcTemplate", "JdbcTemplate");
+        requireOnlyBean(beanFactory, Flyway.class, "testDatabaseFlyway", "Flyway");
+        requireOnlyBean(beanFactory, FlywayMigrationInitializer.class,
+                "testDatabaseFlywayInitializer", "Flyway initializer");
+        rejectBeans(beanFactory, HibernatePropertiesCustomizer.class);
+        rejectBeans(beanFactory, EntityManagerFactoryBuilderCustomizer.class);
+        rejectBeans(beanFactory, PersistenceUnitManager.class);
+        requireJpaBean(beanFactory, JpaVendorAdapter.class, "jpaVendorAdapter");
+        requireJpaBean(beanFactory, EntityManagerFactoryBuilder.class, "entityManagerFactoryBuilder");
+        requireJpaBean(beanFactory, EntityManagerFactory.class, "entityManagerFactory");
+    }
+
+    static void requireJpaBean(ConfigurableListableBeanFactory beanFactory, Class<?> type, String expected) {
+        String[] names = beanFactory.getBeanNamesForType(type, true, false);
+        if (names.length != 1 || !expected.equals(names[0])
+                || !(beanFactory.getBeanDefinition(expected) instanceof AnnotatedBeanDefinition definition)
+                || definition.getFactoryMethodMetadata() == null
+                || !definition.getFactoryMethodMetadata().getDeclaringClassName()
+                        .equals("org.springframework.boot.autoconfigure.orm.jpa.JpaBaseConfiguration")) {
+            throw new IllegalStateException("Unexpected " + type.getSimpleName() + " beans: " + Arrays.toString(names));
+        }
+    }
+
+    static void rejectBeans(ConfigurableListableBeanFactory beanFactory, Class<?> type) {
+        String[] names = beanFactory.getBeanNamesForType(type, true, false);
+        if (names.length != 0) {
+            throw new IllegalStateException("Unexpected " + type.getSimpleName() + " beans: " + Arrays.toString(names));
+        }
+    }
+
+    static void requireOnlyBean(ConfigurableListableBeanFactory beanFactory, Class<?> type,
+                                String expected, String description) {
+        String[] names = beanFactory.getBeanNamesForType(type, true, false);
+        if (names.length != 1 || !expected.equals(names[0])) {
+            throw new IllegalStateException("Unexpected " + description + " beans: " + Arrays.toString(names));
+        }
+        if (!(beanFactory.getBeanDefinition(expected) instanceof AnnotatedBeanDefinition definition)
+                || definition.getFactoryMethodMetadata() == null
+                || !TestDatabaseConfiguration.class.getName()
+                        .equals(definition.getFactoryMethodMetadata().getDeclaringClassName())) {
+            throw new IllegalStateException("Unexpected " + description + " bean definition: " + expected);
+        }
+    }
+
+    static void verifyConnection(Connection connection) throws SQLException {
+        try (Statement statement = connection.createStatement();
+             ResultSet resultSet = statement.executeQuery("SELECT current_database(), current_user")) {
+            if (!resultSet.next()
+                    || !TestDatabaseTarget.DATABASE_NAME.equals(resultSet.getString(1))
+                    || !TestDatabaseTarget.DATABASE_USER.equals(resultSet.getString(2))) {
+                throw new SQLException("Refusing database operation: connected database and user must be "
+                        + TestDatabaseTarget.DATABASE_NAME + " and " + TestDatabaseTarget.DATABASE_USER);
+            }
+        }
+    }
+
+    static final class GuardedDataSource extends DelegatingDataSource implements AutoCloseable {
+        private final HikariDataSource pool;
+
+        GuardedDataSource(HikariDataSource delegate) {
+            super(delegate);
+            this.pool = delegate;
+        }
+
+        @Override
+        public Connection getConnection() throws SQLException {
+            Connection connection = super.getConnection();
+            try {
+                verifyConnection(connection);
+                return connection;
+            } catch (SQLException | RuntimeException exception) {
+                try {
+                    connection.close();
+                } catch (SQLException closeException) {
+                    exception.addSuppressed(closeException);
+                }
+                throw exception;
+            }
+        }
+
+        @Override
+        public Connection getConnection(String username, String password) throws SQLException {
+            throw new SQLException("Per-connection credentials are not permitted in integration tests");
+        }
+
+        @Override
+        public <T> T unwrap(Class<T> type) throws SQLException {
+            if (type.isInstance(this)) {
+                return type.cast(this);
+            }
+            throw new SQLException("Unwrapping the guarded test datasource is not permitted");
+        }
+
+        @Override
+        public boolean isWrapperFor(Class<?> type) {
+            return type.isInstance(this);
+        }
+
+        @Override
+        public void close() {
+            pool.close();
+        }
+    }
+
+    static record TestDatabaseTarget(String url, String username, String password) {
+        static final String DATABASE_NAME = "payment_ledger_v6_test";
+        static final String DATABASE_USER = "payment_ledger_test";
+
+        static TestDatabaseTarget fromEnvironment() {
+            return parse(
+                    System.getenv("PAYMENT_LEDGER_TEST_DATABASE_URL"),
+                    System.getenv("PAYMENT_LEDGER_TEST_DATABASE_USERNAME"),
+                    System.getenv("PAYMENT_LEDGER_TEST_DATABASE_PASSWORD"));
+        }
+
+        static TestDatabaseTarget parse(String url, String username, String password) {
+            if (url == null || url.isBlank()) {
+                throw new IllegalArgumentException("PAYMENT_LEDGER_TEST_DATABASE_URL is required");
+            }
+            if (!url.startsWith("jdbc:postgresql://")) {
+                throw new IllegalArgumentException(
+                        "Test database URL must use jdbc:postgresql://host:port/payment_ledger_v6_test");
+            }
+
+            URI uri;
+            try {
+                uri = URI.create(url.substring("jdbc:".length()));
+            } catch (IllegalArgumentException exception) {
+                throw new IllegalArgumentException("Test database URL is malformed", exception);
+            }
+            if (!"postgresql".equals(uri.getScheme())
+                    || uri.getHost() == null
+                    || !("/" + DATABASE_NAME).equals(uri.getRawPath())
+                    || uri.getRawUserInfo() != null
+                    || containsCredentialParameter(uri.getRawQuery())
+                    || uri.getFragment() != null) {
+                throw new IllegalArgumentException(
+                        "Test database URL must target only " + DATABASE_NAME + " without embedded credentials");
+            }
+            if (!DATABASE_USER.equals(username)) {
+                throw new IllegalArgumentException(
+                        "PAYMENT_LEDGER_TEST_DATABASE_USERNAME must be " + DATABASE_USER);
+            }
+
+            return new TestDatabaseTarget(url, username, password);
+        }
+
+        private static boolean containsCredentialParameter(String query) {
+            if (query == null) {
+                return false;
+            }
+            for (String parameter : query.split("&")) {
+                int separator = parameter.indexOf('=');
+                String rawName = separator < 0 ? parameter : parameter.substring(0, separator);
+                String name = URLDecoder.decode(rawName, StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
+                if ("user".equals(name) || "password".equals(name)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
     }
 }

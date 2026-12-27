@@ -8,13 +8,16 @@ import com.portfolio.ledger.auth.UserPrincipal;
 import com.portfolio.ledger.exception.ConflictException;
 import com.portfolio.ledger.exception.ForbiddenException;
 import com.portfolio.ledger.exception.NotFoundException;
-import com.portfolio.ledger.exception.ConflictException;
 import com.portfolio.ledger.idempotency.IdempotencyRecord;
 import com.portfolio.ledger.idempotency.IdempotencyRecordRepository;
 import com.portfolio.ledger.idempotency.RequestFingerprint;
 import com.portfolio.ledger.ledger.LedgerEntry;
 import com.portfolio.ledger.ledger.LedgerEntryRepository;
 import com.portfolio.ledger.ledger.LedgerEntryType;
+import com.portfolio.ledger.ledger.JournalPostingService;
+import com.portfolio.ledger.ledger.JournalTransaction;
+import com.portfolio.ledger.ledger.JournalTransactionRepository;
+import com.portfolio.ledger.ledger.JournalTransactionType;
 import com.portfolio.ledger.user.User;
 import com.portfolio.ledger.user.UserRepository;
 import org.springframework.stereotype.Service;
@@ -34,6 +37,8 @@ public class TransferTransaction {
     private final UserRepository userRepository;
     private final TransferRepository transferRepository;
     private final LedgerEntryRepository ledgerEntryRepository;
+    private final JournalTransactionRepository journalTransactionRepository;
+    private final JournalPostingService journalPostingService;
     private final IdempotencyRecordRepository idempotencyRepository;
     private final RequestFingerprint fingerprint;
     private final ObjectMapper objectMapper;
@@ -44,6 +49,8 @@ public class TransferTransaction {
             UserRepository userRepository,
             TransferRepository transferRepository,
             LedgerEntryRepository ledgerEntryRepository,
+            JournalTransactionRepository journalTransactionRepository,
+            JournalPostingService journalPostingService,
             IdempotencyRecordRepository idempotencyRepository,
             RequestFingerprint fingerprint,
             ObjectMapper objectMapper,
@@ -52,6 +59,8 @@ public class TransferTransaction {
         this.userRepository = userRepository;
         this.transferRepository = transferRepository;
         this.ledgerEntryRepository = ledgerEntryRepository;
+        this.journalTransactionRepository = journalTransactionRepository;
+        this.journalPostingService = journalPostingService;
         this.idempotencyRepository = idempotencyRepository;
         this.fingerprint = fingerprint;
         this.objectMapper = objectMapper;
@@ -92,11 +101,17 @@ public class TransferTransaction {
 
         source.debit(request.amount());
         destination.credit(request.amount());
+        String transferReference = "TRF-" + UUID.randomUUID();
+        JournalTransaction journal = journalTransactionRepository.saveAndFlush(new JournalTransaction(
+                "TRANSFER-" + transferReference, JournalTransactionType.TRANSFER,
+                "Transfer " + transferReference, currency, user, null));
         Transfer transfer = transferRepository.saveAndFlush(new Transfer(
-                "TRF-" + UUID.randomUUID(), source, destination, request.amount(), currency, user));
-        ledgerEntryRepository.saveAll(List.of(
-                new LedgerEntry(transfer, source, LedgerEntryType.DEBIT, request.amount(), currency),
-                new LedgerEntry(transfer, destination, LedgerEntryType.CREDIT, request.amount(), currency)));
+                transferReference, source, destination, request.amount(), currency, user, journal));
+        List<LedgerEntry> entries = List.of(
+                new LedgerEntry(journal, transfer, source, null, LedgerEntryType.DEBIT, request.amount(), currency),
+                new LedgerEntry(journal, transfer, destination, null, LedgerEntryType.CREDIT, request.amount(), currency));
+        journalPostingService.validate(journal, entries);
+        ledgerEntryRepository.saveAll(entries);
 
         TransferResponse response = TransferResponse.from(transfer);
         idempotency.complete(201, objectMapper.valueToTree(response), transfer);
@@ -129,15 +144,22 @@ public class TransferTransaction {
 
         source.debit(original.getAmount());
         destination.credit(original.getAmount());
+        String reversalReference = "TRF-" + UUID.randomUUID();
+        JournalTransaction journal = journalTransactionRepository.saveAndFlush(new JournalTransaction(
+                "REVERSAL-" + reversalReference, JournalTransactionType.REVERSAL,
+                "Reversal " + reversalReference, original.getCurrency(), actor, null));
         Transfer reversal = new Transfer(
-                "TRF-" + UUID.randomUUID(), source, destination, original.getAmount(), original.getCurrency(), actor);
+                reversalReference, source, destination, original.getAmount(), original.getCurrency(), actor, journal);
         reversal.setReversalOfTransfer(original);
         reversal = transferRepository.saveAndFlush(reversal);
-        ledgerEntryRepository.saveAll(List.of(
-                new LedgerEntry(reversal, source, LedgerEntryType.DEBIT, original.getAmount(), original.getCurrency()),
-                new LedgerEntry(reversal, destination, LedgerEntryType.CREDIT, original.getAmount(),
-                        original.getCurrency())));
         original.markReversed();
+        List<LedgerEntry> entries = List.of(
+                new LedgerEntry(journal, reversal, source, null, LedgerEntryType.DEBIT,
+                        original.getAmount(), original.getCurrency()),
+                new LedgerEntry(journal, reversal, destination, null, LedgerEntryType.CREDIT,
+                        original.getAmount(), original.getCurrency()));
+        journalPostingService.validate(journal, entries);
+        ledgerEntryRepository.saveAll(entries);
         auditService.record(actor, "TRANSFER_REVERSED", "TRANSFER", original.getId().toString(),
                 java.util.Map.of("reversalTransferId", reversal.getId().toString(),
                         "amount", original.getAmount(), "currency", original.getCurrency()));

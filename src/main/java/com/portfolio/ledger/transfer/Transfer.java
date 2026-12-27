@@ -1,6 +1,7 @@
 package com.portfolio.ledger.transfer;
 
 import com.portfolio.ledger.account.Account;
+import com.portfolio.ledger.ledger.JournalTransaction;
 import com.portfolio.ledger.user.User;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -16,6 +17,7 @@ import jakarta.persistence.Table;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.Objects;
 import java.util.UUID;
 
 @Entity
@@ -56,6 +58,10 @@ public class Transfer {
     @JoinColumn(name = "initiated_by", nullable = false)
     private User initiatedBy;
 
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "journal_transaction_id", unique = true)
+    private JournalTransaction journalTransaction;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
@@ -71,13 +77,15 @@ public class Transfer {
             Account destinationAccount,
             BigDecimal amount,
             String currency,
-            User initiatedBy) {
+            User initiatedBy,
+            JournalTransaction journalTransaction) {
         this.referenceId = referenceId;
         this.sourceAccount = sourceAccount;
         this.destinationAccount = destinationAccount;
         this.amount = amount;
         this.currency = currency;
         this.initiatedBy = initiatedBy;
+        this.journalTransaction = Objects.requireNonNull(journalTransaction, "journalTransaction is required");
         this.status = TransferStatus.SUCCESS;
     }
 
@@ -127,6 +135,14 @@ public class Transfer {
 
     public User getInitiatedBy() {
         return initiatedBy;
+    }
+
+    public JournalTransaction getJournalTransaction() {
+        return journalTransaction;
+    }
+
+    public Transfer getReversalOfTransfer() {
+        return reversalOfTransfer;
     }
 
     public Instant getCreatedAt() {

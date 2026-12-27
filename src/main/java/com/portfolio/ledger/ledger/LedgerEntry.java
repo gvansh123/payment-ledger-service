@@ -15,6 +15,7 @@ import jakarta.persistence.Table;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.Objects;
 import java.util.UUID;
 
 @Entity
@@ -24,12 +25,20 @@ public class LedgerEntry {
     private UUID id;
 
     @ManyToOne(fetch = FetchType.LAZY, optional = false)
-    @JoinColumn(name = "transfer_id", nullable = false, updatable = false)
+    @JoinColumn(name = "journal_transaction_id", nullable = false, updatable = false)
+    private JournalTransaction journalTransaction;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "transfer_id", updatable = false)
     private Transfer transfer;
 
-    @ManyToOne(fetch = FetchType.LAZY, optional = false)
-    @JoinColumn(name = "account_id", nullable = false, updatable = false)
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "account_id", updatable = false)
     private Account account;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "general_ledger_account_id", updatable = false)
+    private GeneralLedgerAccount generalLedgerAccount;
 
     @Enumerated(EnumType.STRING)
     @Column(name = "entry_type", nullable = false, length = 8, updatable = false)
@@ -47,12 +56,24 @@ public class LedgerEntry {
     protected LedgerEntry() {
     }
 
-    public LedgerEntry(Transfer transfer, Account account, LedgerEntryType entryType, BigDecimal amount, String currency) {
+    public LedgerEntry(
+            JournalTransaction journalTransaction,
+            Transfer transfer,
+            Account account,
+            GeneralLedgerAccount generalLedgerAccount,
+            LedgerEntryType entryType,
+            BigDecimal amount,
+            String currency) {
+        if ((account == null) == (generalLedgerAccount == null)) {
+            throw new IllegalArgumentException("Exactly one customer or general-ledger account is required");
+        }
+        this.journalTransaction = Objects.requireNonNull(journalTransaction, "journalTransaction is required");
         this.transfer = transfer;
         this.account = account;
-        this.entryType = entryType;
-        this.amount = amount;
-        this.currency = currency;
+        this.generalLedgerAccount = generalLedgerAccount;
+        this.entryType = Objects.requireNonNull(entryType, "entryType is required");
+        this.amount = Objects.requireNonNull(amount, "amount is required");
+        this.currency = Objects.requireNonNull(currency, "currency is required");
     }
 
     @PrePersist
@@ -65,12 +86,20 @@ public class LedgerEntry {
         return id;
     }
 
+    public JournalTransaction getJournalTransaction() {
+        return journalTransaction;
+    }
+
     public Transfer getTransfer() {
         return transfer;
     }
 
     public Account getAccount() {
         return account;
+    }
+
+    public GeneralLedgerAccount getGeneralLedgerAccount() {
+        return generalLedgerAccount;
     }
 
     public LedgerEntryType getEntryType() {
