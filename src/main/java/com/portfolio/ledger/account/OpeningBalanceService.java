@@ -51,7 +51,7 @@ public class OpeningBalanceService {
         try {
             return transaction.execute(principal.id(), accountId, normalizedKey, normalizedAmount, requestHash);
         } catch (OpeningBalanceTransaction.ReservationConflict exception) {
-            return transaction.replay(principal.id(), normalizedKey, requestHash);
+            return transaction.replay(principal.id(), accountId, normalizedKey, normalizedAmount, requestHash);
         } catch (PessimisticLockingFailureException exception) {
             throw new ServiceUnavailableException("OPENING_BALANCE_LOCK_UNAVAILABLE");
         } finally {
@@ -88,6 +88,9 @@ public class OpeningBalanceService {
             Objects.requireNonNull(balance, "balance is required");
             amount = amount.setScale(4, RoundingMode.UNNECESSARY);
             balance = balance.setScale(4, RoundingMode.UNNECESSARY);
+            if (amount.signum() <= 0 || amount.precision() > 19 || balance.compareTo(amount) != 0) {
+                throw new IllegalArgumentException("Invalid opening-balance amounts");
+            }
         }
     }
 

@@ -12,6 +12,8 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.List;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
 
 @RestController
 @RequestMapping("/api/v1/admin/reconciliation")
@@ -30,12 +32,23 @@ public class ReconciliationController {
 
     @GetMapping
     @PreAuthorize("hasRole('ADMIN')")
+    @Operation(summary = "Reconcile accounts", description = "Requires the ADMIN role.")
+    @ApiResponse(responseCode = "200", description = "Account reconciliation results")
+    @ApiResponse(responseCode = "401", description = "Authentication required")
+    @ApiResponse(responseCode = "403", description = "ADMIN role required")
+    @ApiResponse(responseCode = "503", description = "Authentication dependency unavailable")
     public List<AccountReconciliationService.ReconciliationResult> reconcileAll() {
         return reconciliationService.reconcileAll();
     }
 
     @GetMapping("/journals")
     @PreAuthorize("hasRole('ADMIN')")
+    @Operation(summary = "Reconcile journals", description = "Requires the ADMIN role.")
+    @ApiResponse(responseCode = "200", description = "Journal integrity issues")
+    @ApiResponse(responseCode = "400", description = "Invalid pagination")
+    @ApiResponse(responseCode = "401", description = "Authentication required")
+    @ApiResponse(responseCode = "403", description = "ADMIN role required")
+    @ApiResponse(responseCode = "503", description = "Authentication dependency unavailable")
     public Page<ReconciliationRepository.IntegrityIssue> reconcileJournals(
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {

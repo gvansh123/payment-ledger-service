@@ -70,7 +70,7 @@ class OpeningBalanceServiceTest {
                 new OpeningBalanceService.OpeningBalanceResponse(
                         accountId, UUID.randomUUID(), new BigDecimal("5.0000"), "INR", new BigDecimal("5.0000")));
         when(transaction.execute(admin.id(), accountId, "key", new BigDecimal("5.0000"), hash)).thenThrow(failure);
-        when(transaction.replay(admin.id(), "key", hash)).thenReturn(result);
+        when(transaction.replay(admin.id(), accountId, "key", new BigDecimal("5.0000"), hash)).thenReturn(result);
         assertSame(result, service.open(admin, accountId, "key", new BigDecimal("5")));
     }
 

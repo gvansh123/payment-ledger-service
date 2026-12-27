@@ -3,6 +3,7 @@ package com.portfolio.ledger.auth;
 import com.portfolio.ledger.exception.ConflictException;
 import com.portfolio.ledger.exception.BadRequestException;
 import com.portfolio.ledger.exception.UnauthorizedException;
+import com.portfolio.ledger.exception.PostgresConstraintViolations;
 import com.portfolio.ledger.user.User;
 import com.portfolio.ledger.user.UserRepository;
 import com.portfolio.ledger.user.UserRole;
@@ -39,7 +40,10 @@ public class AuthService {
         try {
             userRepository.saveAndFlush(user);
         } catch (DataIntegrityViolationException exception) {
-            throw new ConflictException("EMAIL_ALREADY_REGISTERED");
+            if (PostgresConstraintViolations.isUniqueConstraint(exception, "uq_users_email")) {
+                throw new ConflictException("EMAIL_ALREADY_REGISTERED");
+            }
+            throw exception;
         }
         return responseFor(user);
     }

@@ -313,6 +313,10 @@ class PaymentAcceptanceIntegrationTest {
 
         TransferService.TransferResult reversal =
                 transferService.reverse(UserPrincipal.from(admin), originalTransferId);
+        assertEquals(transferRepository.findById(reversal.body().id()).orElseThrow().getCreatedAt(),
+                reversal.body().createdAt());
+        assertEquals(0, reversal.body().createdAt().getNano() % 1_000);
+        assertTrue(reversal.body().createdAt().toString().endsWith("Z"));
         UUID reversalJournalId = journalIdForTransfer(reversal.body().id());
         JournalTransaction originalJournalAfter =
                 journalTransactionRepository.findById(originalJournalId).orElseThrow();

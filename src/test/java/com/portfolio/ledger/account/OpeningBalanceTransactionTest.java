@@ -8,6 +8,7 @@ import com.portfolio.ledger.exception.ForbiddenException;
 import com.portfolio.ledger.idempotency.IdempotencyRecord;
 import com.portfolio.ledger.idempotency.IdempotencyRecordRepository;
 import com.portfolio.ledger.idempotency.IdempotencyStatus;
+import com.portfolio.ledger.idempotency.ReplayExpiry;
 import com.portfolio.ledger.ledger.GeneralLedgerAccount;
 import com.portfolio.ledger.ledger.GeneralLedgerAccountRepository;
 import com.portfolio.ledger.ledger.GeneralLedgerAccountType;
@@ -42,9 +43,11 @@ import java.math.BigDecimal;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.Clock;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -78,6 +81,8 @@ class OpeningBalanceTransactionTest {
     final UUID actorId = UUID.randomUUID();
     final UUID accountId = UUID.randomUUID();
     final ObjectMapper objectMapper = new ObjectMapper();
+    final Clock clock = mock(Clock.class);
+    final Instant now = Instant.parse("2026-01-01T00:00:00Z");
     JournalPostingService postingService;
     OpeningBalanceTransaction transaction;
     Account account;
@@ -87,7 +92,8 @@ class OpeningBalanceTransactionTest {
     void setUp() {
         postingService = spy(new JournalPostingService());
         transaction = new OpeningBalanceTransaction(users, accounts, generalLedgerAccounts, journals, entries,
-                transfers, postingService, idempotencyRecords, auditService, objectMapper);
+                transfers, postingService, idempotencyRecords, auditService, objectMapper, new ReplayExpiry(clock));
+        lenient().when(clock.instant()).thenReturn(now);
         account = new Account("ACC1001", actor, "JPY");
         ReflectionTestUtils.setField(account, "id", accountId);
         equity = new GeneralLedgerAccount("OPENING_BALANCE_EQUITY_JPY",
@@ -292,10 +298,11 @@ class OpeningBalanceTransactionTest {
         var body = new OpeningBalanceService.OpeningBalanceResponse(
                 accountId, UUID.randomUUID(), new BigDecimal("12.5000"), "JPY", new BigDecimal("12.5000"));
         var record = replaySnapshot("COMPLETED", objectMapper.writeValueAsString(body));
-        assertEquals(body, transaction.replay(actorId, "key", "hash").body());
-        assertThrows(ConflictException.class, () -> transaction.replay(actorId, "key", "other-hash"));
-        when(record.getUnexpired()).thenReturn(false);
-        assertThrows(ConflictException.class, () -> transaction.replay(actorId, "key", "hash"));
+        authoritative(body);
+        assertEquals(body, replay(body.amount(), "hash").body());
+        assertThrows(ConflictException.class, () -> replay(body.amount(), "other-hash"));
+        when(record.getExpiresAtEpoch()).thenReturn(BigDecimal.valueOf(now.getEpochSecond()));
+        assertThrows(ConflictException.class, () -> replay(body.amount(), "hash"));
     }
 
     @ParameterizedTest
@@ -306,8 +313,9 @@ class OpeningBalanceTransactionTest {
                 accountId, UUID.randomUUID(), amount, currency, amount);
         String storedJson = objectMapper.writeValueAsString(objectMapper.valueToTree(original));
         replaySnapshot("COMPLETED", storedJson);
+        authoritative(original);
 
-        var replay = transaction.replay(actorId, "key", "hash");
+        var replay = replay(amount, "hash");
         assertEquals(201, replay.statusCode());
         assertEquals(0, amount.compareTo(replay.body().amount()));
         assertEquals(0, amount.compareTo(replay.body().balance()));
@@ -323,11 +331,11 @@ class OpeningBalanceTransactionTest {
         ObjectNode json = objectMapper.valueToTree(original);
         json.remove(field);
         var record = replaySnapshot("COMPLETED", objectMapper.writeValueAsString(json));
-        assertThrows(IllegalStateException.class, () -> transaction.replay(actorId, "key", "hash"));
+        assertThrows(IllegalStateException.class, () -> replay(new BigDecimal("12.5000"), "hash"));
 
         json.putNull(field);
         when(record.getResponseJson()).thenReturn(objectMapper.writeValueAsString(json));
-        assertThrows(IllegalStateException.class, () -> transaction.replay(actorId, "key", "hash"));
+        assertThrows(IllegalStateException.class, () -> replay(new BigDecimal("12.5000"), "hash"));
     }
 
     @Test
@@ -336,21 +344,57 @@ class OpeningBalanceTransactionTest {
                 accountId, UUID.randomUUID(), new BigDecimal("12.5000"), "USD", new BigDecimal("12.5000"));
         ObjectNode json = objectMapper.valueToTree(original);
         var record = replaySnapshot("COMPLETED", "{");
-        assertThrows(IllegalStateException.class, () -> transaction.replay(actorId, "key", "hash"));
+        assertThrows(IllegalStateException.class, () -> replay(new BigDecimal("12.5000"), "hash"));
 
         json.put("accountId", "not-a-uuid");
         when(record.getResponseJson()).thenReturn(objectMapper.writeValueAsString(json));
-        assertThrows(IllegalStateException.class, () -> transaction.replay(actorId, "key", "hash"));
+        assertThrows(IllegalStateException.class, () -> replay(new BigDecimal("12.5000"), "hash"));
 
         json.put("accountId", accountId.toString());
         json.put("journalTransactionId", "not-a-uuid");
         when(record.getResponseJson()).thenReturn(objectMapper.writeValueAsString(json));
-        assertThrows(IllegalStateException.class, () -> transaction.replay(actorId, "key", "hash"));
+        assertThrows(IllegalStateException.class, () -> replay(new BigDecimal("12.5000"), "hash"));
 
         json.put("journalTransactionId", original.journalTransactionId().toString());
         json.put("currency", "usd");
         when(record.getResponseJson()).thenReturn(objectMapper.writeValueAsString(json));
-        assertThrows(IllegalStateException.class, () -> transaction.replay(actorId, "key", "hash"));
+        assertThrows(IllegalStateException.class, () -> replay(new BigDecimal("12.5000"), "hash"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"negative", "zero", "balance", "currency", "large"})
+    void replayRejectsSemanticallyInvalidAmountsAndCurrency(String invalid) throws Exception {
+        var original = new OpeningBalanceService.OpeningBalanceResponse(
+                accountId, UUID.randomUUID(), new BigDecimal("12.5000"), "INR", new BigDecimal("12.5000"));
+        ObjectNode json = objectMapper.valueToTree(original);
+        switch (invalid) {
+            case "negative" -> {
+                json.put("amount", new BigDecimal("-12.5000"));
+                json.put("balance", new BigDecimal("-12.5000"));
+            }
+            case "zero" -> {
+                json.put("amount", BigDecimal.ZERO);
+                json.put("balance", BigDecimal.ZERO);
+            }
+            case "balance" -> json.put("balance", new BigDecimal("10.0000"));
+            case "currency" -> json.put("currency", "US");
+            case "large" -> {
+                json.put("amount", new BigDecimal("1000000000000000.0000"));
+                json.put("balance", new BigDecimal("1000000000000000.0000"));
+            }
+            default -> throw new IllegalArgumentException(invalid);
+        }
+        replaySnapshot("COMPLETED", objectMapper.writeValueAsString(json));
+        assertThrows(IllegalStateException.class, () -> replay(new BigDecimal("12.5000"), "hash"));
+    }
+
+    @Test
+    void replayRejectsUnexpectedStoredHttpStatus() throws Exception {
+        var body = new OpeningBalanceService.OpeningBalanceResponse(
+                accountId, UUID.randomUUID(), BigDecimal.ONE, "INR", BigDecimal.ONE);
+        var record = replaySnapshot("COMPLETED", objectMapper.writeValueAsString(body));
+        when(record.getResponseStatusCode()).thenReturn(200);
+        assertThrows(IllegalStateException.class, () -> replay(BigDecimal.ONE, "hash"));
     }
 
     @Test
@@ -363,19 +407,92 @@ class OpeningBalanceTransactionTest {
     @Test
     void replayDoesNotTreatAnInProgressReservationAsSuccess() {
         replaySnapshot("IN_PROGRESS", null);
-        assertThrows(ConflictException.class, () -> transaction.replay(actorId, "key", "hash"));
+        assertThrows(ConflictException.class, () -> replay(BigDecimal.ONE, "hash"));
+    }
+
+    @Test
+    void rejectsRecordThatExpiresWhileReplayLookupIsRunning() {
+        var record = mock(IdempotencyRecordRepository.ReplaySnapshot.class);
+        when(record.getExpiresAtEpoch()).thenReturn(BigDecimal.valueOf(now.plusSeconds(60).getEpochSecond()));
+        var current = new AtomicReference<>(now);
+        when(clock.instant()).thenAnswer(invocation -> current.get());
+        when(idempotencyRecords.findReplaySnapshot(eq(actorId), eq("CREATE_OPENING_BALANCE"), eq("key")))
+                .thenAnswer(invocation -> {
+                    current.set(now.plusSeconds(60).plusNanos(1));
+                    return Optional.of(record);
+                });
+        assertEquals("IDEMPOTENCY_RECORD_EXPIRED",
+                assertThrows(ConflictException.class, () -> replay(BigDecimal.ONE, "hash")).getCode());
+        verify(record, never()).getResponseJson();
     }
 
     private IdempotencyRecordRepository.ReplaySnapshot replaySnapshot(String status, String responseJson) {
         var record = mock(IdempotencyRecordRepository.ReplaySnapshot.class);
-        lenient().when(record.getUnexpired()).thenReturn(true);
+        lenient().when(record.getExpiresAtEpoch()).thenReturn(BigDecimal.valueOf(now.plusSeconds(60).getEpochSecond()));
         lenient().when(record.getRequestHash()).thenReturn("hash");
         lenient().when(record.getStatus()).thenReturn(status);
         lenient().when(record.getResponseStatusCode()).thenReturn(201);
         lenient().when(record.getResponseJson()).thenReturn(responseJson);
-        when(idempotencyRecords.findReplaySnapshot(eq(actorId), eq("CREATE_OPENING_BALANCE"), eq("key"),
-                any(Instant.class))).thenReturn(Optional.of(record));
+        when(idempotencyRecords.findReplaySnapshot(eq(actorId), eq("CREATE_OPENING_BALANCE"), eq("key")))
+                .thenReturn(Optional.of(record));
         return record;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"account", "amount", "currency", "journal", "actor", "entry-amount"})
+    void replayRejectsAValidButMismatchedOperation(String field) throws Exception {
+        var body = new OpeningBalanceService.OpeningBalanceResponse(
+                accountId, UUID.randomUUID(), new BigDecimal("12.5000"), "JPY", new BigDecimal("12.5000"));
+        authoritative(body);
+        ObjectNode json = objectMapper.valueToTree(body);
+        switch (field) {
+            case "account" -> json.put("accountId", UUID.randomUUID().toString());
+            case "amount" -> {
+                json.put("amount", new BigDecimal("13.0000"));
+                json.put("balance", new BigDecimal("13.0000"));
+            }
+            case "currency" -> json.put("currency", "USD");
+            case "journal" -> json.put("journalTransactionId", UUID.randomUUID().toString());
+            case "actor" -> when(actor.getId()).thenReturn(UUID.randomUUID());
+            case "entry-amount" -> when(entries.findAllByJournalTransaction_IdOrderByCreatedAtAsc(
+                    body.journalTransactionId())).thenReturn(List.of());
+            default -> throw new IllegalArgumentException(field);
+        }
+        replaySnapshot("COMPLETED", objectMapper.writeValueAsString(json));
+        assertThrows(IllegalStateException.class, () -> replay(body.amount(), "hash"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {-1, 0, 1})
+    void checksExpiryAgainAtFinalReplayDecision(long secondsAfterExpiry) throws Exception {
+        var body = new OpeningBalanceService.OpeningBalanceResponse(
+                accountId, UUID.randomUUID(), new BigDecimal("12.5000"), "JPY", new BigDecimal("12.5000"));
+        replaySnapshot("COMPLETED", objectMapper.writeValueAsString(body));
+        authoritative(body);
+        when(clock.instant()).thenReturn(now, now.plusSeconds(60 + secondsAfterExpiry));
+        if (secondsAfterExpiry < 0) {
+            assertEquals(body, replay(body.amount(), "hash").body());
+        } else {
+            assertEquals("IDEMPOTENCY_RECORD_EXPIRED",
+                    assertThrows(ConflictException.class, () -> replay(body.amount(), "hash")).getCode());
+        }
+    }
+
+    private OpeningBalanceService.OpeningBalanceResult replay(BigDecimal amount, String hash) {
+        return transaction.replay(actorId, accountId, "key", amount, hash);
+    }
+
+    private void authoritative(OpeningBalanceService.OpeningBalanceResponse body) {
+        ReflectionTestUtils.setField(account, "currency", body.currency());
+        lenient().when(actor.getId()).thenReturn(actorId);
+        JournalTransaction journal = new JournalTransaction("OPENING-BALANCE-" + accountId,
+                JournalTransactionType.OPENING_BALANCE, "opening", body.currency(), actor, account);
+        ReflectionTestUtils.setField(journal, "id", body.journalTransactionId());
+        LedgerEntry credit = new LedgerEntry(journal, null, account, null, LedgerEntryType.CREDIT,
+                body.amount(), body.currency());
+        lenient().when(journals.findById(body.journalTransactionId())).thenReturn(Optional.of(journal));
+        lenient().when(entries.findAllByJournalTransaction_IdOrderByCreatedAtAsc(body.journalTransactionId()))
+                .thenReturn(List.of(credit));
     }
 
     private PSQLException postgresError(String sqlState, String constraint) {

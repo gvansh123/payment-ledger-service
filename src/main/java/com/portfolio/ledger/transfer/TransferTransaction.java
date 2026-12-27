@@ -113,7 +113,7 @@ public class TransferTransaction {
         journalPostingService.validate(journal, entries);
         ledgerEntryRepository.saveAll(entries);
 
-        TransferResponse response = TransferResponse.from(transfer);
+        TransferResponse response = TransferResponse.from(transfer).withCanonicalCreatedAt();
         idempotency.complete(201, objectMapper.valueToTree(response), transfer);
         idempotencyRepository.save(idempotency);
         auditService.record(user, "TRANSFER_CREATED", "TRANSFER", transfer.getId().toString(),
@@ -163,7 +163,7 @@ public class TransferTransaction {
         auditService.record(actor, "TRANSFER_REVERSED", "TRANSFER", original.getId().toString(),
                 java.util.Map.of("reversalTransferId", reversal.getId().toString(),
                         "amount", original.getAmount(), "currency", original.getCurrency()));
-        return new TransferService.TransferResult(201, TransferResponse.from(reversal));
+        return new TransferService.TransferResult(201, TransferResponse.from(reversal).withCanonicalCreatedAt());
     }
 
     @Transactional(readOnly = true)

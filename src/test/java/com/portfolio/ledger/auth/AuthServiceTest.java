@@ -9,6 +9,9 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.ServerErrorMessage;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
 import java.util.Optional;
@@ -16,6 +19,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -56,6 +60,22 @@ class AuthServiceTest {
     }
 
     @Test
+    void registrationClassifiesOnlyTheEmailUniquenessRaceAsConflict() {
+        when(userRepository.existsByEmail("person@example.com")).thenReturn(false);
+        when(passwordEncoder.encode("a-long-password")).thenReturn("bcrypt-hash");
+        var duplicate = new DataIntegrityViolationException("duplicate",
+                postgresError("23505", "uq_users_email"));
+        var unrelated = new DataIntegrityViolationException("other",
+                postgresError("23505", "users_pkey"));
+        when(userRepository.saveAndFlush(any(User.class))).thenThrow(duplicate, unrelated);
+        var request = new AuthService.RegisterRequest("person@example.com", "a-long-password");
+
+        assertEquals("EMAIL_ALREADY_REGISTERED",
+                assertThrows(ConflictException.class, () -> authService.register(request)).getCode());
+        assertSame(unrelated, assertThrows(DataIntegrityViolationException.class, () -> authService.register(request)));
+    }
+
+    @Test
     void loginUsesNormalizedEmailAndVerifiesPassword() {
         User user = new User("person@example.com", "bcrypt-hash", com.portfolio.ledger.user.UserRole.CUSTOMER);
         when(userRepository.findByEmail("person@example.com")).thenReturn(Optional.of(user));
@@ -66,5 +86,10 @@ class AuthServiceTest {
                 new AuthService.LoginRequest("Person@Example.com", "a-long-password"));
 
         assertEquals("jwt", response.accessToken());
+    }
+
+    private PSQLException postgresError(String state, String constraint) {
+        return new PSQLException(new ServerErrorMessage(
+                "SERROR\0C" + state + "\0Mlocalized message\0n" + constraint + "\0\0"));
     }
 }

@@ -6,9 +6,11 @@ import com.portfolio.ledger.audit.AuditService;
 import com.portfolio.ledger.exception.ConflictException;
 import com.portfolio.ledger.exception.ForbiddenException;
 import com.portfolio.ledger.exception.NotFoundException;
+import com.portfolio.ledger.exception.PostgresConstraintViolations;
 import com.portfolio.ledger.idempotency.IdempotencyRecord;
 import com.portfolio.ledger.idempotency.IdempotencyRecordRepository;
 import com.portfolio.ledger.idempotency.IdempotencyStatus;
+import com.portfolio.ledger.idempotency.ReplayExpiry;
 import com.portfolio.ledger.ledger.GeneralLedgerAccount;
 import com.portfolio.ledger.ledger.GeneralLedgerAccountRepository;
 import com.portfolio.ledger.ledger.GeneralLedgerAccountType;
@@ -23,7 +25,6 @@ import com.portfolio.ledger.transfer.TransferRepository;
 import com.portfolio.ledger.user.User;
 import com.portfolio.ledger.user.UserRepository;
 import com.portfolio.ledger.user.UserRole;
-import org.postgresql.util.PSQLException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.stereotype.Service;
@@ -31,15 +32,10 @@ import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
-import java.sql.SQLException;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
-import java.util.ArrayDeque;
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 
 @Service
@@ -55,12 +51,13 @@ public class OpeningBalanceTransaction {
     private final IdempotencyRecordRepository idempotencyRecords;
     private final AuditService auditService;
     private final ObjectMapper objectMapper;
+    private final ReplayExpiry replayExpiry;
 
     public OpeningBalanceTransaction(
             UserRepository users, AccountRepository accounts, GeneralLedgerAccountRepository generalLedgerAccounts,
             JournalTransactionRepository journals, LedgerEntryRepository entries, TransferRepository transfers,
             JournalPostingService postingService, IdempotencyRecordRepository idempotencyRecords,
-            AuditService auditService, ObjectMapper objectMapper) {
+            AuditService auditService, ObjectMapper objectMapper, ReplayExpiry replayExpiry) {
         this.users = users;
         this.accounts = accounts;
         this.generalLedgerAccounts = generalLedgerAccounts;
@@ -71,6 +68,7 @@ public class OpeningBalanceTransaction {
         this.idempotencyRecords = idempotencyRecords;
         this.auditService = auditService;
         this.objectMapper = objectMapper;
+        this.replayExpiry = replayExpiry;
     }
 
     @PreAuthorize("hasRole('ADMIN') and @openingBalanceService.isWorkerInvocationAuthorized(#actorId)")
@@ -86,7 +84,7 @@ public class OpeningBalanceTransaction {
             reservation = idempotencyRecords.saveAndFlush(new IdempotencyRecord(
                     actor, OPERATION, key, requestHash, now.plus(30, ChronoUnit.DAYS)));
         } catch (DataIntegrityViolationException exception) {
-            if (isReservationConflict(exception)) {
+            if (PostgresConstraintViolations.isUniqueConstraint(exception, "uq_idempotency_scope")) {
                 throw new ReservationConflict(exception);
             }
             throw exception;
@@ -145,13 +143,12 @@ public class OpeningBalanceTransaction {
 
     @PreAuthorize("hasRole('ADMIN') and @openingBalanceService.isWorkerInvocationAuthorized(#actorId)")
     @Transactional(readOnly = true)
-    public OpeningBalanceService.OpeningBalanceResult replay(UUID actorId, String key, String requestHash) {
+    public OpeningBalanceService.OpeningBalanceResult replay(
+            UUID actorId, UUID accountId, String key, BigDecimal amount, String requestHash) {
         requireAdmin(actorId);
-        var record = idempotencyRecords.findReplaySnapshot(actorId, OPERATION, key, Instant.now())
+        var record = idempotencyRecords.findReplaySnapshot(actorId, OPERATION, key)
                 .orElseThrow(() -> new ConflictException("IDEMPOTENCY_RECORD_UNAVAILABLE"));
-        if (!record.getUnexpired()) {
-            throw new ConflictException("IDEMPOTENCY_RECORD_EXPIRED");
-        }
+        replayExpiry.requireUnexpired(record.getExpiresAtEpoch());
         if (!record.getRequestHash().equals(requestHash)) {
             throw new ConflictException("IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD");
         }
@@ -161,15 +158,34 @@ public class OpeningBalanceTransaction {
         if (!IdempotencyStatus.COMPLETED.name().equals(record.getStatus())) {
             throw new ConflictException("IDEMPOTENT_REQUEST_FAILED");
         }
-        if (record.getResponseStatusCode() == null || record.getResponseJson() == null) {
+        if (!Integer.valueOf(201).equals(record.getResponseStatusCode()) || record.getResponseJson() == null) {
             throw new IllegalStateException("Completed opening-balance response is missing");
         }
         try {
             var body = objectMapper.readValue(
                     record.getResponseJson(), OpeningBalanceService.OpeningBalanceResponse.class);
-            if (body == null) {
-                throw new IllegalStateException("Completed opening-balance response is null");
+            if (body == null || !accountId.equals(body.accountId()) || body.amount().compareTo(amount) != 0) {
+                throw new IllegalStateException("Completed opening-balance response is invalid");
             }
+            var account = accounts.findById(accountId)
+                    .orElseThrow(() -> new IllegalStateException("Opening-balance account is missing"));
+            var journal = journals.findById(body.journalTransactionId())
+                    .orElseThrow(() -> new IllegalStateException("Opening-balance journal is missing"));
+            if (!body.currency().equals(account.getCurrency())
+                    || journal.getTransactionType() != JournalTransactionType.OPENING_BALANCE
+                    || journal.getOpeningBalanceAccount() == null
+                    || !accountId.equals(journal.getOpeningBalanceAccount().getId())
+                    || journal.getActor() == null || !actorId.equals(journal.getActor().getId())
+                    || !body.currency().equals(journal.getCurrency())
+                    || !("OPENING-BALANCE-" + accountId).equals(journal.getReferenceId())
+                    || entries.findAllByJournalTransaction_IdOrderByCreatedAtAsc(journal.getId()).stream()
+                            .noneMatch(entry -> entry.getEntryType() == LedgerEntryType.CREDIT
+                                    && entry.getAccount() != null && accountId.equals(entry.getAccount().getId())
+                                    && body.currency().equals(entry.getCurrency())
+                                    && entry.getAmount().compareTo(body.amount()) == 0)) {
+                throw new IllegalStateException("Completed opening-balance response does not match its journal");
+            }
+            replayExpiry.requireUnexpired(record.getExpiresAtEpoch());
             return new OpeningBalanceService.OpeningBalanceResult(record.getResponseStatusCode(), body);
         } catch (JsonProcessingException exception) {
             throw new IllegalStateException("Could not read the stored opening-balance response", exception);
@@ -182,38 +198,6 @@ public class OpeningBalanceTransaction {
             throw new ForbiddenException("ADMIN_REQUIRED");
         }
         return actor;
-    }
-
-    private boolean isReservationConflict(DataIntegrityViolationException exception) {
-        boolean foundReservationConflict = false;
-        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        var pending = new ArrayDeque<Throwable>();
-        pending.add(exception);
-        while (!pending.isEmpty()) {
-            Throwable current = pending.removeFirst();
-            if (!visited.add(current)) {
-                continue;
-            }
-            if (current.getCause() != null) {
-                pending.addLast(current.getCause());
-            }
-            if (current instanceof SQLException sqlException) {
-                if (sqlException.getNextException() != null) {
-                    pending.addLast(sqlException.getNextException());
-                }
-                if (sqlException.getSQLState() != null && !"23505".equals(sqlException.getSQLState())) {
-                    return false;
-                }
-                if (sqlException instanceof PSQLException postgres) {
-                    if (!"23505".equals(postgres.getSQLState()) || postgres.getServerErrorMessage() == null
-                            || !"uq_idempotency_scope".equals(postgres.getServerErrorMessage().getConstraint())) {
-                        return false;
-                    }
-                    foundReservationConflict = true;
-                }
-            }
-        }
-        return foundReservationConflict;
     }
 
     static final class ReservationConflict extends RuntimeException {

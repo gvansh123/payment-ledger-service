@@ -56,7 +56,7 @@ public class AccountController {
             @PathVariable String id,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {
-        if (page < 0 || size < 1 || size > 100) {
+        if (page < 0 || size < 1 || size > 100 || (long) page * size > Integer.MAX_VALUE) {
             throw new com.portfolio.ledger.exception.BadRequestException("INVALID_PAGE_REQUEST");
         }
         return accountService.statement(principal, id, PageRequest.of(page, size));
